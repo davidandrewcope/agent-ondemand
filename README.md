@@ -62,7 +62,9 @@ The plugin supplies the exact model, loopback listener and private socket, web U
 
 ## Run with OMP 19.4.0
 
-OMP 19.4.0 can route a native worker's auxiliary inference separately from its selected model. A hosted parent delegating to an `ondemand` worker is therefore refused. Use an explicitly offline OMP session and select an exact `ondemand` preset for each worker. A parent holds its port while waiting for tools, so its worker must use a different port. Sibling workers may share a port and take turns. This leaves ordinary OMP sessions unchanged.
+**Hosted parent → local worker is blocked on OMP 19.4.0**, even with an explicitly approved `task` model. The worker's main model selection does not constrain the parent's task-label request. The label can contain the assignment. Neither selecting `ondemand/qwen` nor turning off retry fallback fixes that. See the [release-source findings and upstream proposal](docs/mixed-provider.md).
+
+Use an offline `ondemand` parent and an exact `ondemand` preset for each worker. A parent holds its port while waiting for tools, so its worker must use a different port. Sibling workers may share a port and take turns. Other providers' ordinary tasks are not blocked by this extension.
 
 For local inference, save this as a separate OMP settings overlay, for example `~/.omp/agent/agent-ondemand-offline.yml`. Keeping these settings separate lets other OMP sessions keep their usual routing.
 
@@ -88,6 +90,8 @@ For a noninteractive `task` that explicitly selects a model for a built-in worke
 
 The extension stops its owned server at the end of the active turn or on cancellation. Agent Hub keeps the worker transcript. A follow-up is a new turn and starts the same preset again. When automatic compaction is off, start a fresh task if its history no longer fits the preset.
 
+For lifecycle diagnostics, set `AGENT_ONDEMAND_DIAGNOSTICS=1` before starting OMP. The plugin writes JSON records to stderr with a per-turn ID, provider, preset and port. `starting` reports queue wait; `ready` reports the verified model and startup time. `inference-end` times the local request through stream completion, not just response headers. `shutdown` distinguishes normal stop, forced kill, an already exited engine, failure and no process started. These records do not include prompts, generated text, credentials or raw engine logs. Diagnostics are off by default.
+
 ## Engine adapters
 
 `engine` can also name an absolute path to a trusted JavaScript module. An adapter runs with OMP's OS permissions. Version 3 receives the flattened `preset.args` and exposes:
@@ -105,5 +109,13 @@ llama.cpp is the only bundled adapter. Strata, Project Maya, and tqLLM need thei
 bun test
 bun run build
 ```
+
+On Linux with user/network namespaces enabled, `ip`, OMP 19.4.0, a GPU-enabled `llama-server`, and a local tool-capable Qwen GGUF, run the bounded integration check:
+
+```sh
+AGENT_ONDEMAND_SMOKE_MODEL=/absolute/path/to/qwen.gguf bun run test:omp
+```
+
+The check uses a temporary OMP home and a loopback-only network, not your accounts or settings. It exercises the native mixed-route refusal with a simulated non-local provider, startup and inference errors, a real offline llama.cpp worker, and a follow-up and cancellation in Agent Hub. The ordinary `bun test` command needs neither OMP nor a GPU.
 
 For a one-session trial **without installing**, run the command in [Run with OMP 19.4.0](#run-with-omp-1940) from the checkout and add `--extension .`. Omit that flag if you already linked the plugin.

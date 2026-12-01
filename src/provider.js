@@ -6,6 +6,12 @@ const BASE = "http://127.0.0.1:1/v1";
 const engines = new EngineQueue();
 const requestOwner = Symbol("agent-ondemand request owner");
 const costs = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+let traceId = 0;
+function lifecycleTrace(model, port) {
+  if (process.env.AGENT_ONDEMAND_DIAGNOSTICS !== "1") return;
+  const id = ++traceId;
+  return fields => console.error(JSON.stringify({ source: "agent-ondemand", id, provider: PROVIDER, model, port, ...fields }));
+}
 const policy = {
   "models.offline": true,
   "retry.modelFallback": false,
@@ -75,8 +81,12 @@ export async function bindProvider(pi, presets, host) {
     if (payload?.[requestOwner] !== true || !isLocal(ctx.model) || ctx.isIdle()) return;
     // Agent Hub wake turns can use a different provider session ID. Bind to the
     // session that owns the request hook, not to OMP's provider cache identity.
-    run ??= { presetId: ctx.model.id, cwd: ctx.cwd, ui: ctx.hasUI ? ctx.ui : undefined,
-      refusal: missingPolicy(pi), controller: new AbortController() };
+    if (!run) {
+      const model = ctx.model.id;
+      const trace = lifecycleTrace(model, specs.get(model)?.preset.port);
+      run = { presetId: model, cwd: ctx.cwd, ui: ctx.hasUI ? ctx.ui : undefined,
+        checkPolicy: () => missingPolicy(pi), controller: new AbortController(), trace };
+    }
     return { ...payload, [requestOwner]: run };
   });
   pi.on("agent_end", finish);
@@ -85,9 +95,9 @@ export async function bindProvider(pi, presets, host) {
   pi.on("before_subagent_spawn", (event, ctx) => {
     const routes = event.patterns.filter(pattern => pattern.startsWith(`${PROVIDER}/`));
     if (routes.length === 0 && !isLocal(ctx.model)) return;
-    const reason = missingPolicy(pi) ?? (!isLocal(ctx.model)
-      ? "OMP 19.4 cannot keep native task labels and auxiliary inference local under a hosted parent. Start with an On-Demand Models parent in offline mode."
-      : undefined);
+    if (!isLocal(ctx.model)) return { block: true, reason:
+      "OMP 19.4 cannot confine task labels and auxiliary inference to a local worker under another provider. Use an offline ondemand parent." };
+    const reason = missingPolicy(pi);
     if (reason) return { block: true, reason };
     const [route] = routes;
     const id = route?.slice(PROVIDER.length + 1).split(":", 1)[0];
@@ -119,7 +129,12 @@ export async function bindProvider(pi, presets, host) {
 
       async function dispatch(model, context, options) {
         if (!options?.onPayload) throw new Error("On-Demand Models does not start for auxiliary model requests.");
-        let owner, engine, requestSignal;
+        let owner, engine, requestSignal, inferenceStart;
+        function endInference(outcome) {
+          if (inferenceStart === undefined) return;
+          owner.trace({ event: "inference-end", outcome, inferenceMs: Math.round(performance.now() - inferenceStart) });
+          inferenceStart = undefined;
+        }
         try {
           const native = host.streamOpenAICompletions({ ...model, baseUrl: BASE }, context, {
             ...options, headers: {}, apiKey: "agent-ondemand-local", maxHttpAttempts: 1,
@@ -129,12 +144,13 @@ export async function bindProvider(pi, presets, host) {
               if (!active || active === true || model.id !== active.presetId || (owner && owner !== active)) {
                 throw new Error("On-Demand Models only launches for an active agent turn on the selected preset.");
               }
-              if (active.refusal) throw new Error(active.refusal);
               owner = active;
+              const refusal = owner.checkPolicy();
+              if (refusal) throw new Error(refusal);
               requestSignal = options.signal ? AbortSignal.any([options.signal, owner.controller.signal]) : owner.controller.signal;
               requestSignal.throwIfAborted();
               owner.engine ??= engines.acquire({
-                ...specs.get(model.id), cwd: owner.cwd, signal: requestSignal,
+                ...specs.get(model.id), cwd: owner.cwd, signal: requestSignal, trace: owner.trace,
                 onReady({ model, url }) { owner.ui?.notify(url ? `${model} ready on GPU · ${url}` : `${model} ready on GPU`, "info"); },
               });
               engine = await owner.engine;
@@ -145,17 +161,25 @@ export async function bindProvider(pi, presets, host) {
               if (!engine || String(url) !== `${BASE}/chat/completions` || init?.method !== "POST" || typeof init.body !== "string") {
                 throw new Error("Unexpected On-Demand Models request; no network fallback is permitted.");
               }
+              const refusal = owner.checkPolicy();
+              if (refusal) throw new Error(refusal);
               const body = JSON.parse(init.body);
               for (const field in body) if (!agentRequestFields.has(field)) delete body[field];
+              if (owner.trace) inferenceStart = performance.now();
               return engine.complete(body, init.signal ? AbortSignal.any([requestSignal, init.signal]) : requestSignal);
             },
           });
           for await (const event of native) {
-            if (event.type === "error") await closeRun(owner);
+            if (event.type === "error") {
+              endInference(event.reason === "aborted" || requestSignal?.aborted ? "cancelled" : "failed");
+              await closeRun(owner);
+            } else if (event.type === "done") endInference("completed");
             output.push(event);
           }
           output.end(await native.result());
+          endInference("completed");
         } catch (error) {
+          endInference(requestSignal?.aborted ? "cancelled" : "failed");
           await closeRun(owner);
           throw error;
         }

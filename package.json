@@ -5,7 +5,8 @@
   "type": "module",
   "scripts": {
     "build": "bun build src/index.js --target=bun --external '@oh-my-pi/*' --outdir=dist",
-    "test": "bun test"
+    "test": "bun test",
+    "test:omp": "unshare --user --map-root-user --net --pid --fork --kill-child --mount-proc sh -ec 'ip link set lo up; exec bun test/omp-smoke.js'"
   },
   "omp": { "extensions": ["./src/index.js"] }
 }

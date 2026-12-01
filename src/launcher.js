@@ -28,12 +28,15 @@ function signalOwned(child, signal) {
   if (process.platform !== "win32") {
     try {
       process.kill(-child.pid, signal);
-      return;
+      return true;
     } catch (error) {
       if (error.code !== "ESRCH") throw error;
+      return false; // No owned process group. Never fall back to a bare PID.
     }
   }
-  if (!child.killed) child.kill(signal);
+  if (child.exitCode !== null || child.signalCode != null) return false;
+  child.kill(signal);
+  return true;
 }
 
 function groupExists(child) {
@@ -57,24 +60,32 @@ async function drain(stream, logs) {
   if (tail) logs.push(tail);
 }
 
-async function openEngine({ adapter, preset, metadata, signal, cwd, onReady }) {
+async function openEngine({ adapter, preset, metadata, signal, cwd, onReady, trace }, startedAt) {
   const startup = AbortSignal.any([signal, AbortSignal.timeout(preset.startupTimeoutMs)]);
   const workspace = await mkdtemp(`${tmpdir()}/agent-ondemand-`);
   const logs = [];
   let child, drained, closing;
   const forceExit = () => signalOwned(child, "SIGKILL");
   const close = () => closing ??= (async () => {
+    let outcome = "not-started";
     try {
-      if (child) {
-        signalOwned(child, "SIGTERM");
-        const exited = await Promise.race([child.exited.then(() => true), sleep(1000, false, { ref: false })]);
-        if (!exited || groupExists(child)) forceExit();
-        await child.exited;
-        await drained;
+      try {
+        if (child) {
+          outcome = signalOwned(child, "SIGTERM") ? "stopped" : "already-exited";
+          const exited = await Promise.race([child.exited.then(() => true), sleep(1000, false, { ref: false })]);
+          if ((!exited || groupExists(child)) && forceExit()) outcome = "force-killed";
+          await child.exited;
+          await drained;
+        }
+      } finally {
+        process.off("exit", forceExit);
+        await rm(workspace, { recursive: true, force: true });
       }
+    } catch (error) {
+      outcome = "failed";
+      throw error;
     } finally {
-      process.off("exit", forceExit);
-      await rm(workspace, { recursive: true, force: true });
+      trace?.({ event: "shutdown", outcome });
     }
   })();
 
@@ -106,8 +117,10 @@ async function openEngine({ adapter, preset, metadata, signal, cwd, onReady }) {
       await sleep(100, undefined, { signal: readySignal });
     }
     if (typeof ready.modelId !== "string" || !ready.modelId) throw new Error("Engine did not identify the verified model.");
+    trace?.({ event: "ready", verifiedModel: ready.model, startupMs: Math.round(performance.now() - startedAt) });
     onReady?.({ model: ready.model, url: plan.publicUrl });
     return {
+      signal: AbortSignal.any([signal, exited.signal]),
       close,
       complete(body, requestSignal) {
         const active = AbortSignal.any([signal, requestSignal, exited.signal, AbortSignal.timeout(preset.requestTimeoutMs)]);
@@ -116,6 +129,7 @@ async function openEngine({ adapter, preset, metadata, signal, cwd, onReady }) {
       },
     };
   } catch (error) {
+    trace?.({ event: "startup-end", outcome: signal.aborted ? "cancelled" : "failed", startupMs: Math.round(performance.now() - startedAt) });
     await close();
     signal.throwIfAborted();
     const reason = startup.aborted ? "Local engine startup timed out." : error.message;
@@ -128,7 +142,8 @@ export class EngineQueue {
   #slots = new Map();
 
   async acquire(options) {
-    const { preset: { port }, signal } = options;
+    const { preset: { port }, signal, trace } = options;
+    const queuedAt = trace && performance.now();
     const slots = this.#slots;
     signal.throwIfAborted();
     let waiters = slots.get(port);
@@ -140,9 +155,13 @@ export class EngineQueue {
         gate.reject(signal.reason);
       };
       waiters.push(gate.resolve);
+      trace?.({ event: "queued" });
       signal.addEventListener("abort", abort, { once: true });
       try {
         await gate.promise;
+      } catch (error) {
+        trace?.({ event: "queue-end", outcome: "cancelled", queueMs: Math.round(performance.now() - queuedAt) });
+        throw error;
       } finally {
         signal.removeEventListener("abort", abort);
       }
@@ -156,17 +175,30 @@ export class EngineQueue {
       if (next) next();
       else slots.delete(port);
     };
+    let engine;
     try {
       signal.throwIfAborted();
-      const engine = await openEngine(options);
-      let releasing;
-      return {
-        complete: engine.complete,
-        close: () => releasing ??= engine.close().finally(advance),
-      };
+      const startedAt = trace && performance.now();
+      trace?.({ event: "starting", queueMs: Math.round(startedAt - queuedAt) });
+      engine = await openEngine(options, startedAt);
     } catch (error) {
       advance();
       throw error;
     }
+
+    // A cancelled tool wait or a crashed engine must not hold the port until
+    // the next provider request. Explicit close still joins the same teardown.
+    let releasing;
+    const close = () => {
+      engine.signal.removeEventListener("abort", stop);
+      return releasing ??= engine.close().finally(advance);
+    };
+    const stop = () => { void close().catch(() => {}); };
+    if (engine.signal.aborted) {
+      await close();
+      engine.signal.throwIfAborted();
+    }
+    engine.signal.addEventListener("abort", stop, { once: true });
+    return { complete: engine.complete, close };
   }
 }

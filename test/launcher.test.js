@@ -58,3 +58,55 @@ test("CPU readiness refusal stops the owned engine without making an inference r
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("cancelling during startup stops the unverified process and admits the next preset", async () => {
+  const root = await mkdtemp(join(tmpdir(), "agent-ondemand-startup-"));
+  const queue = new EngineQueue();
+  const controller = new AbortController();
+  const probing = Promise.withResolvers();
+  const slow = { ...adapter, async probe(options) {
+    const result = await adapter.probe(options);
+    if (!result.ready) return result;
+    probing.resolve();
+    await new Promise((_, reject) => options.signal.addEventListener("abort", () => reject(options.signal.reason), { once: true }));
+  } };
+  let successor;
+  try {
+    const starting = queue.acquire({ ...setup(root, "starting", 33175, controller.signal), adapter: slow });
+    await Promise.race([probing.promise, starting]);
+    const next = queue.acquire(setup(root, "next", 33175));
+    controller.abort();
+    await expect(starting).rejects.toHaveProperty("name", "AbortError");
+    successor = await next;
+    expect(await readFile(join(root, "starting"), "utf8")).toBe("0");
+    expect(await (await successor.complete({}, signal())).json()).toEqual({ model: "next" });
+  } finally {
+    controller.abort();
+    await successor?.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("aborting a streaming lease releases it without agent_end and stale close cannot stop its successor", async () => {
+  const root = await mkdtemp(join(tmpdir(), "agent-ondemand-abort-"));
+  const queue = new EngineQueue();
+  const controller = new AbortController();
+  let first, second;
+  try {
+    first = await queue.acquire(setup(root, "first", 33176, controller.signal, "hold"));
+    const response = await first.complete({}, controller.signal);
+    const reader = response.body.getReader();
+    expect(new TextDecoder().decode((await reader.read()).value)).toBe("stream started\n");
+    const next = queue.acquire(setup(root, "second", 33176));
+    controller.abort();
+    second = await next;
+    expect(await readFile(join(root, "first"), "utf8")).toBe("1");
+    await first.close();
+    expect(await (await second.complete({}, signal())).json()).toEqual({ model: "second" });
+  } finally {
+    controller.abort();
+    await first?.close();
+    await second?.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
