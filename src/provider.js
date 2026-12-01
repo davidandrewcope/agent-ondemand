@@ -50,7 +50,7 @@ function closeRun(run) {
     run.controller.abort(new DOMException("Local turn ended.", "AbortError"));
     const engine = await run.engine?.catch(() => undefined);
     await engine?.close();
-  })();
+  })().finally(() => run.unregisterExit?.());
 }
 
 export async function bindProvider(pi, presets, host) {
@@ -69,12 +69,14 @@ export async function bindProvider(pi, presets, host) {
     }
   }
 
-  let run;
-  async function finish() {
-    if (!run) return;
-    const previous = run;
-    run = undefined;
-    await closeRun(previous);
+  let run, finishing;
+  function finish() {
+    if (run) {
+      const previous = run;
+      run = undefined;
+      finishing = closeRun(previous);
+    }
+    return finishing; // Disposal must also join a preceding agent_end.
   }
 
   pi.on("before_provider_request", ({ payload }, ctx) => {
@@ -86,6 +88,8 @@ export async function bindProvider(pi, presets, host) {
       const trace = lifecycleTrace(model, specs.get(model)?.preset.port);
       run = { presetId: model, cwd: ctx.cwd, ui: ctx.hasUI ? ctx.ui : undefined,
         checkPolicy: () => missingPolicy(pi), controller: new AbortController(), trace };
+      const owned = run;
+      owned.unregisterExit = host.onProcessExit?.(() => closeRun(owned));
     }
     return { ...payload, [requestOwner]: run };
   });

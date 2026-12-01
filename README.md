@@ -15,9 +15,11 @@ omp plugin list
 
 A local path tells OMP to link the checkout for your user. Keep the checkout at that path. OMP loads `src/index.js` directly, so you do not need to build `dist`, publish an npm package, or pass `--extension` on each launch.
 
+On Linux, engine launch requires Python 3.9+ (standard library including `ctypes`), kernel pidfd support and `/proc/thread-self/children`. If ownership cannot be established, launch fails rather than starting an unprotected engine. No Python packages or background service need to be installed.
+
 Keep your existing [presets](#presets), or create `~/.omp/agent/agent-ondemand.yml` with at least one preset. The plugin does not install an inference engine or download models. Restart OMP from any project and open `/model`. A preset named `qwen` should appear as `ondemand/qwen`. Listing the models does not start a server. To run inference, use the [offline session settings](#run-with-omp-1940) below.
 
-**Update:** Update the files in the linked checkout and restart OMP. **Uninstall:** Run `omp plugin uninstall agent-ondemand`, then restart OMP. You can keep your presets for a later reinstall.
+**Update:** For a Git checkout, run `git pull --ff-only` in the linked directory, then restart OMP. No reinstall is needed. OMP loads uncommitted local edits too. **Uninstall:** Run `omp plugin uninstall agent-ondemand`, then restart OMP. You can keep your presets for a later reinstall.
 
 ## Presets
 
@@ -92,6 +94,10 @@ The extension stops its owned server at the end of the active turn or on cancell
 
 For lifecycle diagnostics, set `AGENT_ONDEMAND_DIAGNOSTICS=1` before starting OMP. The plugin writes JSON records to stderr with a per-turn ID, provider, preset and port. `starting` reports queue wait; `ready` reports the verified model and startup time. `inference-end` times the local request through stream completion, not just response headers. `shutdown` distinguishes normal stop, forced kill, an already exited engine, failure and no process started. These records do not include prompts, generated text, credentials or raw engine logs. Diagnostics are off by default.
 
+On Linux a short-lived launcher owns **one** engine tree and workspace. It waits for either the engine to exit or OMP's private pipe to close. The kernel closes that pipe even on `SIGKILL`. The launcher sends `SIGTERM` to the engine's private process group and allows 0.8 seconds for exit. It then escalates only against its own unreaped children, including orphaned descendants adopted by the Linux subreaper. It waits up to two more seconds for them to exit. It does not look for processes by executable, port or stale PID file. It removes its workspace before confirming shutdown.
+
+An `owned-tree` shutdown receipt means OMP received that confirmation; `failed` means it could not verify cleanup. That OMP process will not reuse a port with unverified cleanup. A dead OMP cannot emit a final record: **no record is not proof of success or failure**. These guarantees do not cover a separately killed launcher, an unkillable kernel task, an inaccessible filesystem, or work delegated to an already running external service. Other operating systems retain the direct-child launcher; they do not have the Linux parent-death or adopted-descendant guarantee.
+
 ## Headless review from a hosted session
 
 A hosted agent with shell access to the GPU machine can invoke a **separate `omp -p` process**. The new process starts a fresh local session with the [offline settings above](#run-with-omp-1940); the caller's session stays online. This is a CLI call that returns stdout, not a native `task`: it does not create a worker in the caller's Agent Hub or inherit its conversation.
@@ -119,7 +125,7 @@ review_log=$(mktemp)
 )
 ```
 
-Treat a nonzero pipeline status as a failed review; do not retry with a hosted model. Inspect `$review_log` locally for `ready` (exact GGUF and full GPU layer offload) and `inference-end`, then delete it when no longer needed. On OMP 19.4.0, print mode can exit before the plugin writes `shutdown` or removes its temporary socket directory. The example cleans up only its own `TMPDIR`. The live check verifies engine exit and port release independently of the log. Separate CLI processes do not share a port queue; run calls using the same port sequentially.
+Treat a nonzero pipeline status as a failed review; do not retry with a hosted model. Inspect `$review_log` locally for `ready` (exact GGUF and full GPU layer offload), `inference-end` and the `shutdown` outcome, then delete it. The Linux launcher does not depend on the caller deleting `TMPDIR` for cleanup. Separate CLI processes do not share a port queue; run calls using the same port sequentially.
 
 **Local inference is not strict local-only processing.** Anything returned to the hosted agent can enter its next provider request. If the report must stay private, redirect the final stdout to an access-controlled local file instead; do not send it or the logs back. `--tools read` and a clean working directory reduce exposure but are not a filesystem sandbox. The [integration check](#local-development) uses a temporary home without provider credentials and a loopback-only network.
 
@@ -140,6 +146,8 @@ llama.cpp is the only bundled adapter. Strata, Project Maya, and tqLLM need thei
 bun test
 bun run build
 ```
+
+On Linux, `bun run test:lifecycle` exercises native OMP headless completion, `SIGTERM` and `SIGKILL` during startup, inference and tool use, engine crash and RPC cancellation with fixture engines. It needs OMP 19.4.0, Python, `ip` and user/PID/network namespaces, but no GPU or credentials. The observer checks exact process handles, reaping, port rebinding and socket/workspace removal **before** test cleanup or namespace exit. An unrelated live listener must survive every case.
 
 On Linux with user/network namespaces enabled, `ip`, OMP 19.4.0, a GPU-enabled `llama-server`, and a local tool-capable Qwen GGUF, run the bounded integration check:
 

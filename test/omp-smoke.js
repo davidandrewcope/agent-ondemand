@@ -115,13 +115,16 @@ try {
   assert.equal(ready?.verifiedModel, basename(model)); // The adapter refuses readiness without full GPU layer offload.
   const turn = review.trace.filter(e => e.id === ready.id);
   assert.ok(turn.some(e => e.event === "inference-end" && e.outcome === "completed"));
-  const shutdown = turn.find(e => e.event === "shutdown");
-  if (shutdown) assert.notEqual(shutdown.outcome, "failed");
+  const shutdown = turn.filter(e => e.event === "shutdown");
+  assert.equal(shutdown.length, 1, "normal headless shutdown must produce one cleanup receipt");
+  assert.ok(["stopped", "force-killed"].includes(shutdown[0].outcome));
+  assert.equal(shutdown[0].scope, "owned-tree");
   const exe = await realpath(llama);
   await until("headless engine exit and port release", async () => !(await hasLiveEngine(exe)) && await free(qwenPort), 5000);
+  assert.ok(!(await readdir(env.TMPDIR)).some(name => name.startsWith("agent-ondemand-")), "engine workspace survived headless exit");
   assert.equal(await Bun.file(input).text(), source);
   assert.equal(primary, before); assert.equal(auxiliary, 0);
-  console.log(`Headless stdout: ${finding}\nVerified ${ready.verifiedModel} on GPU; engine exited and port ${qwenPort} released (shutdown record: ${shutdown?.outcome ?? "not emitted"}).`);
+  console.log(`Headless stdout: ${finding}\nVerified ${ready.verifiedModel} on GPU; engine exited, workspace removed and port ${qwenPort} released (shutdown: ${shutdown[0].outcome}).`);
 
   await Bun.write(join(work, "proof.txt"), first); await Bun.write(join(work, "next.txt"), follow);
   await put(agent, "config.yml", config(true));

@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { existsSync } from "node:fs";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rename, rm, symlink, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { EngineQueue } from "../src/launcher.js";
@@ -107,6 +107,36 @@ test("aborting a streaming lease releases it without agent_end and stale close c
     controller.abort();
     await first?.close();
     await second?.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test.skipIf(process.platform !== "linux")("unconfirmed workspace cleanup fails closed for waiting and subsequent presets", async () => {
+  const root = await mkdtemp(join(tmpdir(), "agent-ondemand-unconfirmed-"));
+  const queue = new EngineQueue(), events = [];
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  let link;
+  const broken = { ...adapter, async prepare(_preset, { workspace }) {
+    link = workspace;
+    await rename(workspace, join(root, "original"));
+    await symlink(join(root, "original"), workspace); // The owner must not follow a replacement symlink.
+    entered.resolve();
+    await release.promise;
+    throw new Error("start interrupted");
+  } };
+  try {
+    const failed = queue.acquire({ ...setup(root, "bad", 33179), adapter: broken, trace: e => events.push(e) });
+    await Promise.race([entered.promise, failed]);
+    const queued = queue.acquire(setup(root, "waiting", 33179));
+    release.resolve();
+    const [first, next] = await Promise.allSettled([failed, queued]);
+    expect(first.reason?.message).toContain("Could not verify cleanup");
+    expect(next.reason?.message).toContain("blocked after unverified cleanup");
+    expect(events.filter(e => e.event === "shutdown").map(e => e.outcome)).toEqual(["failed"]);
+    await expect(queue.acquire(setup(root, "later", 33179))).rejects.toThrow("blocked after unverified cleanup");
+  } finally {
+    release.resolve();
+    if (link) await unlink(link);
     await rm(root, { recursive: true, force: true });
   }
 });

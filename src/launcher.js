@@ -2,6 +2,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { createServer } from "node:net";
 import { setTimeout as sleep } from "node:timers/promises";
+import linuxLeaseProgram from "./linux-lease.py" with { type: "text" };
 
 function assertPortFree(port) {
   return new Promise((resolve, reject) => {
@@ -49,9 +50,11 @@ function groupExists(child) {
     throw error;
   }
 }
-async function drain(stream, logs) {
+class IncompleteCleanup extends Error {}
+
+async function drain(stream, logs, signal) {
   let tail = "";
-  for await (const chunk of stream.pipeThrough(new TextDecoderStream())) {
+  for await (const chunk of stream.pipeThrough(new TextDecoderStream(), { signal })) {
     const lines = (tail + chunk).split(/\r?\n/);
     tail = lines.pop().slice(-8192);
     for (const line of lines) if (line) logs.push(line.slice(-8192));
@@ -60,9 +63,43 @@ async function drain(stream, logs) {
   if (tail) logs.push(tail);
 }
 
+// Linux: the lease holds only a private pipe, a workspace and its own child
+// tree. The OS closes the write end even if OMP never runs another callback.
+function linuxLease(logs) {
+  const python = Bun.which("python3");
+  if (!python) throw new Error("Linux engine ownership requires Python 3.9+ with pidfd support.");
+  const child = Bun.spawn([python, "-I", "-S", "-c", linuxLeaseProgram, tmpdir()], {
+    env: cleanEnv(process.env), detached: true, stdin: "pipe", stdout: "pipe", stderr: "pipe",
+  });
+  const logging = new AbortController();
+  const drained = drain(child.stderr, logs, logging.signal);
+  drained.catch(() => {});
+  return {
+    child,
+    workspace: child.stdout.text(),
+    async start(command, additions = {}) {
+      child.stdin.write(JSON.stringify([command, additions]) + "\n");
+      await child.stdin.flush();
+    },
+    async stop() {
+      child.stdin.end();
+      const code = await Promise.race([child.exited, sleep(4000, "timeout", { ref: false })]);
+      const outcome = ["not-started", "stopped", "force-killed", "already-exited"][code - 20];
+      // An unconfirmed owner exit may leave a writer on the log pipe.
+      if (!outcome) {
+        logging.abort();
+        await drained.catch(() => {});
+        throw new Error(`Linux engine cleanup was not verified (lease exit ${code}). ${logs.slice(-3).join("\n")}`);
+      }
+      await drained;
+      return outcome;
+    },
+  };
+}
+
 async function openEngine({ adapter, preset, metadata, signal, cwd, onReady, trace }, startedAt) {
   const startup = AbortSignal.any([signal, AbortSignal.timeout(preset.startupTimeoutMs)]);
-  const workspace = await mkdtemp(`${tmpdir()}/agent-ondemand-`);
+  let workspace, lease;
   const logs = [];
   let child, drained, closing;
   const forceExit = () => signalOwned(child, "SIGKILL");
@@ -70,7 +107,8 @@ async function openEngine({ adapter, preset, metadata, signal, cwd, onReady, tra
     let outcome = "not-started";
     try {
       try {
-        if (child) {
+        if (lease) outcome = await lease.stop();
+        else if (child) {
           outcome = signalOwned(child, "SIGTERM") ? "stopped" : "already-exited";
           const exited = await Promise.race([child.exited.then(() => true), sleep(1000, false, { ref: false })]);
           if ((!exited || groupExists(child)) && forceExit()) outcome = "force-killed";
@@ -79,17 +117,25 @@ async function openEngine({ adapter, preset, metadata, signal, cwd, onReady, tra
         }
       } finally {
         process.off("exit", forceExit);
-        await rm(workspace, { recursive: true, force: true });
+        if (!lease && workspace) await rm(workspace, { recursive: true, force: true });
       }
     } catch (error) {
       outcome = "failed";
-      throw error;
+      throw new IncompleteCleanup(`Could not verify cleanup on port ${preset.port}: ${error.message}`, { cause: error });
     } finally {
-      trace?.({ event: "shutdown", outcome });
+      trace?.({ event: "shutdown", outcome, scope: lease ? "owned-tree" : "direct-child" });
     }
   })();
 
   try {
+    if (process.platform === "linux") {
+      lease = linuxLease(logs);
+      workspace = await lease.workspace;
+      if (!workspace) throw new Error("Linux engine owner did not create a workspace.");
+    } else {
+      workspace = await mkdtemp(`${tmpdir()}/agent-ondemand-`);
+    }
+    startup.throwIfAborted();
     const plan = await adapter.prepare(preset, { workspace, cwd, metadata, signal: startup });
     if (!Array.isArray(plan.args) || typeof plan.request !== "function") {
       throw new Error("Engine adapter must supply launch arguments and a private request transport.");
@@ -97,15 +143,21 @@ async function openEngine({ adapter, preset, metadata, signal, cwd, onReady, tra
     await assertPortFree(preset.port);
     startup.throwIfAborted();
     const resolved = { ...preset, _resolvedModel: plan.model ?? preset.model };
-    child = Bun.spawn([preset.executable, ...plan.args], {
-      cwd: workspace, env: cleanEnv(process.env, plan.env), detached: process.platform !== "win32",
-      stdin: "ignore", stdout: "pipe", stderr: "pipe",
-    });
-    process.once("exit", forceExit);
-    drained = Promise.all([drain(child.stdout, logs), drain(child.stderr, logs)]);
-    drained.catch(() => {});
+    const command = [preset.executable, ...plan.args];
+    if (lease) {
+      child = lease.child;
+      await lease.start(command, plan.env);
+    } else {
+      child = Bun.spawn(command, {
+        cwd: workspace, env: cleanEnv(process.env, plan.env), detached: process.platform !== "win32",
+        stdin: "ignore", stdout: "pipe", stderr: "pipe",
+      });
+      process.once("exit", forceExit);
+      drained = Promise.all([drain(child.stdout, logs), drain(child.stderr, logs)]);
+      drained.catch(() => {});
+    }
     const exited = new AbortController();
-    void child.exited.then(code => exited.abort(new Error(`Local engine exited (${code}).`)));
+    void child.exited.then(code => exited.abort(new Error(lease ? "Local engine lease ended." : `Local engine exited (${code}).`)));
     const readySignal = AbortSignal.any([startup, exited.signal]);
     let ready;
     for (;;) {
@@ -140,6 +192,7 @@ async function openEngine({ adapter, preset, metadata, signal, cwd, onReady, tra
 // Reserve the port through teardown, including while OMP runs tools.
 export class EngineQueue {
   #slots = new Map();
+  #uncertainPorts = new Set();
 
   async acquire(options) {
     const { preset: { port }, signal, trace } = options;
@@ -178,10 +231,12 @@ export class EngineQueue {
     let engine;
     try {
       signal.throwIfAborted();
+      if (this.#uncertainPorts.has(port)) throw new Error(`Local port ${port} is blocked after unverified cleanup. Inspect the previous engine before restarting OMP.`);
       const startedAt = trace && performance.now();
       trace?.({ event: "starting", queueMs: Math.round(startedAt - queuedAt) });
       engine = await openEngine(options, startedAt);
     } catch (error) {
+      if (error instanceof IncompleteCleanup) this.#uncertainPorts.add(port);
       advance();
       throw error;
     }
@@ -191,7 +246,10 @@ export class EngineQueue {
     let releasing;
     const close = () => {
       engine.signal.removeEventListener("abort", stop);
-      return releasing ??= engine.close().finally(advance);
+      return releasing ??= engine.close().catch(error => {
+        if (error instanceof IncompleteCleanup) this.#uncertainPorts.add(port);
+        throw error;
+      }).finally(advance);
     };
     const stop = () => { void close().catch(() => {}); };
     if (engine.signal.aborted) {

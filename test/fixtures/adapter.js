@@ -6,8 +6,9 @@ export const describe = () => ({ contextWindow: 8192 });
 export async function prepare(preset, { workspace }) {
   const socket = `${workspace}/fake.sock`;
   const [stopFile = `${workspace}/stopped`, mode = "gpu"] = preset.args;
+  const script = mode.startsWith("lifecycle:") ? "./lifecycle-engine.js" : "./engine.js";
   return {
-    args: [fileURLToPath(new URL("./engine.js", import.meta.url)), socket, stopFile, preset.model, mode],
+    args: [fileURLToPath(new URL(script, import.meta.url)), socket, stopFile, preset.model, mode, String(preset.port)],
     request(path, options) {
       return fetch(`http://localhost${path}`, { ...options, unix: socket, redirect: "error" });
     },
