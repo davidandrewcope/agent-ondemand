@@ -1,0 +1,11 @@
+{
+  "name": "agent-ondemand",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "bun build src/index.js --target=bun --external '@oh-my-pi/*' --outdir=dist",
+    "test": "bun test"
+  },
+  "omp": { "extensions": ["./src/index.js"] }
+}
