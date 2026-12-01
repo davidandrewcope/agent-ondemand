@@ -2,6 +2,11 @@ import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { pathToFileURL } from "node:url";
 
+const builtins = new Map([
+  ["llama.cpp", () => import("./engines/llama-cpp.js")],
+  ["tqllm", () => import("./engines/tqllm.js")],
+]);
+
 export function mapping(value, label, keys) {
   if (!value || typeof value !== "object" || Object.getPrototypeOf(value) !== Object.prototype) {
     throw new Error(`${label} must be a mapping.`);
@@ -54,7 +59,7 @@ export function parseConfig(text) {
     }
     const p = mapping(value, `preset ${name}`, ["name", "engine", "executable", "model", "port", "startupTimeoutMs", "requestTimeoutMs", "maxTokens", "args"]);
     const engine = p.engine ?? "llama.cpp";
-    if (engine !== "llama.cpp") absolutePath(engine, `${name}.engine (builtin llama.cpp or adapter module)`);
+    if (!builtins.has(engine)) absolutePath(engine, `${name}.engine (built-in engine or absolute adapter module)`);
     if (typeof p.model !== "string" || !p.model.trim() || p.model.includes("\0")) throw new Error(`${name}.model is required.`);
     if (p.name !== undefined && (typeof p.name !== "string" || !p.name.trim())) throw new Error(`${name}.name must be a non-empty string.`);
     presets.set(name, {
@@ -85,9 +90,8 @@ export async function loadConfig(agentDir = join(homedir(), ".omp", "agent")) {
 }
 
 export async function loadAdapter(engine) {
-  const module = engine === "llama.cpp"
-    ? await import("./engines/llama-cpp.js")
-    : await import(pathToFileURL(engine).href);
+  const builtin = builtins.get(engine);
+  const module = builtin ? await builtin() : await import(pathToFileURL(engine).href);
   const adapter = module.default ?? module;
   if (adapter.version !== 3 || ["describe", "prepare", "probe", "complete"].some(key => typeof adapter[key] !== "function")) {
     throw new Error(`Engine adapter ${engine} must export version 3 with describe, prepare, probe, and complete.`);

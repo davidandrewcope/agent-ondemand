@@ -7,6 +7,7 @@
     "build": "bun build src/index.js --target=bun --external '@oh-my-pi/*' --outdir=dist",
     "test": "bun test",
     "test:omp": "unshare --user --map-root-user --net --pid --fork --kill-child --mount-proc sh -ec 'ip link set lo up; exec bun test/omp-smoke.js'",
+    "test:tqllm": "unshare --user --map-root-user --net --pid --fork --kill-child --mount-proc sh -ec 'ip link set lo up; exec bun test/tqllm-smoke.js \"$@\"' sh",
     "test:lifecycle": "unshare --user --map-root-user --net --pid --fork --kill-child --mount-proc sh -ec 'ip link set lo up; exec python3 test/lifecycle-smoke.py'"
   },
   "omp": { "extensions": ["./src/index.js"] }

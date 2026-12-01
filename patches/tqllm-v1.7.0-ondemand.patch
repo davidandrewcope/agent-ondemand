@@ -1,0 +1,244 @@
+diff --git a/tools/serve/session.hpp b/tools/serve/session.hpp
+index 47d5715..d3b052f 100644
+--- a/tools/serve/session.hpp
++++ b/tools/serve/session.hpp
+@@ -148,6 +148,7 @@ struct ChatRequest {
+     std::vector<std::string> stop;
+     uint32_t max_tokens = 64;
+     bool chat = true;
++    bool strict_context = false; // private requests must not silently lose their output budget
+     bool tools = false;  // tool schemas were rendered: parse <tool_call> blocks in the output
+     bool thinking = false;  // prompt opens a <think> block: split the output into reasoning_content / content
+     // reasoning budget, llama.cpp semantics: -1 unlimited, 0 end thinking immediately, N > 0 at most N thinking tokens, then the
+@@ -832,6 +833,8 @@ inline std::vector<uint32_t> prepare(const tqllm::Tokenizer & tokenizer, const C
+     constexpr uint32_t reserve = 64;
+     if (!result.error.empty()) return prompt;
+     if (prompt.size() + reserve >= context) result.error = "prompt leaves no room for generation in the configured context";
++    else if (req.strict_context && req.max_tokens > context - reserve - prompt.size())
++        result.error = "prompt, output budget and engine reserve exceed context";
+     else count = std::min<uint32_t>(req.max_tokens, context - reserve - static_cast<uint32_t>(prompt.size()));
+     return prompt;
+ }
+diff --git a/tools/tqserve.cpp b/tools/tqserve.cpp
+index 71ce7f8..b891e48 100644
+--- a/tools/tqserve.cpp
++++ b/tools/tqserve.cpp
+@@ -24,6 +24,10 @@
+ #if TQLLM_WITH_CUDA
+ #include <cuda_runtime.h>
+ #endif
++#if defined(__linux__) && TQLLM_WITH_CUDA
++#include "registry.hpp"
++#include <sys/un.h>
++#endif
+ 
+ #include <algorithm>
+ #include <filesystem>
+@@ -134,7 +138,28 @@ int bind_socket(const std::string & host, uint16_t port) {
+     return fd;
+ }
+ 
++#if defined(__linux__) && TQLLM_WITH_CUDA
++// The caller owns a fresh mode-0700 workspace. Never unlink a pre-existing listener.
++int bind_private(const std::string & path) {
++    sockaddr_un addr{};
++    if (path.empty() || path.front() != '/' || path.size() >= sizeof(addr.sun_path))
++        throw std::invalid_argument("invalid --ondemand-socket path");
++    addr.sun_family = AF_UNIX;
++    std::memcpy(addr.sun_path, path.c_str(), path.size() + 1);
++    const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
++    if (fd < 0) throw std::runtime_error("cannot open private inference socket");
++    if (::bind(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) || ::listen(fd, 16)) {
++        ::close(fd);
++        throw std::runtime_error("cannot bind private inference socket");
++    }
++    return fd;
++}
++#endif
++
+ void usage() {
++#if defined(__linux__) && TQLLM_WITH_CUDA
++    std::cerr << "  --ondemand-socket PATH: private Qwen CUDA endpoint (protocol 1), alongside the loopback monitor\n";
++#endif
+     std::cerr << "usage: tqserve (--model-dir DIR | --model FILE [--tokenizer FILE]) [--host IPv4] [--port N] [--context N] [--max-tokens N] [--temperature|--temp T --top-p P --top-k K --presence-penalty X --repeat-penalty R --frequency-penalty F (defaults for requests that set none; default greedy, no penalty)] [--reasoning on|off] [--reasoning-effort low|medium|xhigh] [--reasoning-budget N (-1 unlimited, 0 end now; alias --thinking-budget)] [--reasoning-budget-message TEXT] [--reasoning-answer-reserve N (default 8192; 0 = llama.cpp: budget counts inside max_tokens)] [--jinja (default) | --no-jinja] [--chat-template-file FILE] [--chat-template-kwargs JSON] [--mmproj FILE [--image-min-tokens N] [--image-max-tokens N]] "
+                  "[--system TEXT] [--name NAME] [--api-key KEY | --api-key-file FILE] [--np N] [--draft-max N (default: DFlash2 7, DSpark 3)] "
+                  "[--monitor-port N (optional separate dashboard port; default: API port)] [--repeat-limit N (default 256, 0 off)] [--peer http://HOST:PORT ...] [--state-listen HOST:PORT] [--state-peer HOST:PORT ...] [--list-kv] [--list-flags]\n"
+@@ -349,6 +374,8 @@ int main(int argc, char ** argv) {
+     };
+ #endif
+     std::string model_dir, model_path, tokenizer_path, host = "127.0.0.1", name = "tqllm";
++    std::string private_path, receipt;
++    int private_fd = -1;
+     std::string system;  // none by default, like the Qwen3.5/3.8 chat template (--system sets one)
+     std::string api_key;
+     std::vector<tqserve::Peer> peers;  // --peer: other boxes this front door routes requests to
+@@ -394,6 +421,9 @@ int main(int argc, char ** argv) {
+             else if (arg == "--model-dir") model_dir = value();
+             else if (arg == "--model") model_path = value();
+             else if (arg == "--tokenizer") tokenizer_path = value();
++#if defined(__linux__) && TQLLM_WITH_CUDA
++            else if (arg == "--ondemand-socket") private_path = value();
++#endif
+             else if (arg == "--host") host = value();
+             else if (arg == "--port") port = static_cast<uint32_t>(std::stoul(value()));
+             else if (arg == "--context") context = static_cast<uint32_t>(std::stoul(value()));
+@@ -473,6 +503,20 @@ int main(int argc, char ** argv) {
+         if (state_port && state_port == port && (state_host == host || state_host == "0.0.0.0" || host == "0.0.0.0"))
+             throw std::invalid_argument("--state-listen must not be the API address");
+ 
++#if defined(__linux__) && TQLLM_WITH_CUDA
++        if (!private_path.empty()) {
++            if (np != 1 || host != "127.0.0.1" || monitor_port || !peers.empty() || state_port || !state_peers.empty() ||
++                engine.tp_world != 1 || engine.split_layers || engine.split_experts || !engine.plugins.empty() || !engine.lora.empty())
++                throw std::invalid_argument("private inference needs one local, unmodified CUDA model");
++            model_path = std::filesystem::canonical(model_path).string();
++            tokenizer_path = std::filesystem::canonical(tokenizer_path).string();
++            const auto * kind = tqllm::find_engine(model_path);
++            if (!kind || kind->name != "qwen35-gguf" || !std::filesystem::is_regular_file(model_path) ||
++                tqllm::gguf_architecture(model_path) != "qwen35")
++                throw std::invalid_argument("private inference requires a qualified dense qwen35 CUDA GGUF");
++            answer_reserve = 0; // never expand a client's output limit
++        }
++#endif
+         std::cerr << "tqserve: loading model from " << model_path << "\n";
+         tqllm::Tokenizer tokenizer;
+         tokenizer.load(tokenizer_path);
+@@ -548,6 +592,27 @@ int main(int argc, char ** argv) {
+ #endif
+         const uint32_t slot_context = model_ptr->context();  // the memory fit may have halved it
+         tqllm::Model & model = *model_ptr;
++#if defined(__linux__) && TQLLM_WITH_CUDA
++        if (!private_path.empty()) {
++            if (model.slots() != 1 || slot_context != context || !model.incremental())
++                throw std::runtime_error("private inference: wrong slot count, context or streaming backend");
++            tqserve::ChatRequest warm;
++            warm.prompt_text = "Hello"; warm.max_tokens = 1; warm.ignore_eos = true;
++            const auto check = tqserve::decode(tokenizer, model, warm, slot_context);
++            model.synchronize();
++            int device; char pci[32]{};
++            if (!check.error.empty() || check.completion_tokens != 1 || cudaGetDevice(&device) != cudaSuccess ||
++                cudaDeviceGetPCIBusId(pci, sizeof(pci), device) != cudaSuccess || !*pci)
++                throw std::runtime_error("private inference: cannot verify one-token CUDA decode");
++            receipt = "{\"protocol\":1,\"build\":\"" TQLLM_COMMIT "\",\"backend\":\"cuda\",\"architecture\":\"qwen35\",\"warmup_tokens\":1,\"device\":";
++            tqserve::jstr(receipt, pci);
++            receipt += ",\"model_path\":"; tqserve::jstr(receipt, model_path);
++            receipt += ",\"tokenizer_path\":"; tqserve::jstr(receipt, tokenizer_path);
++            receipt += ",\"model_id\":"; tqserve::jstr(receipt, name);
++            receipt += ",\"slots\":" + std::to_string(model.slots()) + ",\"context\":" + std::to_string(slot_context) +
++                       ",\"max_tokens\":" + std::to_string(max_tokens) + "}";
++        }
++#endif
+         {  // --lora: request defaults (ids in load order)
+             auto & ld = tqserve::lora_defaults();
+             ld.paths = engine.lora;
+@@ -765,23 +830,36 @@ int main(int argc, char ** argv) {
+         std::cerr << "tqserve: listening on " << host << ':' << port << " (model=" << name
+                   << ", context=" << slot_context << (np > 1 ? " per slot, slots=" + std::to_string(np) : std::string())
+                   << ")\n";
++#if defined(__linux__) && TQLLM_WITH_CUDA
++        if (!private_path.empty()) private_fd = bind_private(private_path);
++#endif
+ 
+         while (running) {
+-            if (!scheduler && inflight == 0 && model.kv_idle_pending()) {  // idle: compact one old block, unless a client is waiting
++            int selected = listener;
++            if (private_fd >= 0) {
++                tqnet::pollfd_t pf[] = {tqnet::poll_entry(private_fd, POLLIN), tqnet::poll_entry(listener, POLLIN)};
++                const bool idle = inflight == 0 && model.kv_idle_pending();
++                int n = tqnet::poll(pf, 2, idle ? 20 : 250);
++                if (!running) break;
++                if (n < 0) { if (tqnet::interrupted(tqnet::last_error())) continue; throw std::runtime_error("listener poll failed"); }
++                if (!n) { if (idle) model.kv_idle_step(); continue; }
++                selected = (pf[0].revents & POLLIN) ? private_fd : listener;
++            } else if (!scheduler && inflight == 0 && model.kv_idle_pending()) {
+                 auto pf = tqnet::poll_entry(listener, POLLIN);
+                 if (tqnet::poll(&pf, 1, 20) == 0) {
+                     model.kv_idle_step();
+                     continue;
+                 }
+             }
+-            const int client = tqnet::accept(listener);
++            const int client = tqnet::accept(selected);
+             if (client < 0) {
+                 const int e = tqnet::last_error();
+                 if (!running || tqnet::interrupted(e)) break;
+                 std::cerr << "tqserve: accept failed (error " << e << ")\n";
+                 continue;
+             }
+-            auto handle = [&, client] {
++            const bool owned = selected == private_fd;
++            auto handle = [&, client, owned] {
+             tqnet::set_recv_timeout(client, 30);
+             tqserve::Request request;
+             std::string error;
+@@ -811,12 +889,15 @@ int main(int argc, char ** argv) {
+             if (!scheduler && !status_path) hold.lock();
+             std::string body;
+             status = 200;
++            const bool count_only = owned && request.path == "/v1/chat/completions/input_tokens";
+             if (request.method == "GET" && request.path == "/health") {
+                 std::string fit;  // what the memory fit chose (KV, context, buffers); quotes cannot occur in it
+                 for (char ch : model.fit_note()) if (ch != '"' && ch != '\\') fit += ch;
+                 body = "{\"status\":\"ok\",\"engine\":\"" TQLLM_COMMIT "\",\"context\":" + std::to_string(model.context()) +
+                        ",\"fit\":\"" + fit + "\"" +
+                        (plugins_json.empty() ? std::string() : ",\"plugins\":[" + plugins_json + "]") + "}";
++            } else if (owned && request.method == "GET" && request.path == "/ondemand/ready") {
++                body = receipt;
+             } else if (request.path == "/admin/slots" && (request.method == "GET" || request.method == "POST")) {
+                 // live parallelism: POST {"slots": k} admits at most k requests at once (1 .. --np), no reload
+                 if (!scheduler) {
+@@ -876,9 +957,9 @@ int main(int argc, char ** argv) {
+                 }
+             } else if (request.method == "POST" && request.path == "/v1/messages/count_tokens") {
+                 body = "{\"input_tokens\":" + std::to_string(request.body.size() / 4) + "}";  // estimate (Claude Code asks)
+-            } else if (request.method == "POST" && tqserve::api_for_path(request.path) != tqserve::Api::None) {
++            } else if (request.method == "POST" && (count_only || tqserve::api_for_path(request.path) != tqserve::Api::None)) {
+                 // /v1/responses and /v1/messages are rewritten into a chat-completions request and their answers back
+-                const auto api = tqserve::api_for_path(request.path);
++                const auto api = count_only ? tqserve::Api::Chat : tqserve::api_for_path(request.path);
+                 const bool chat = api != tqserve::Api::Completions;
+                 std::string in(request.body.begin(), request.body.end()), adapt_error;
+                 if (api == tqserve::Api::Responses) in = tqserve::responses_to_chat(in, adapt_error);
+@@ -889,6 +970,7 @@ int main(int argc, char ** argv) {
+                 auto parsed = adapt_error.empty()
+                     ? tqserve::parse_request(in, max_tokens, system, chat, reasoning, effort, renderer ? &renderer : nullptr, &default_kwargs)
+                     : tqserve::ChatRequest{};
++                parsed.strict_context = owned;
+                 std::atomic<int> * local_routed = nullptr;  // the router's count for this box, released when the request ends
+                 struct RoutedDone { std::atomic<int> *& n; ~RoutedDone() { if (n) --*n; } } routed_done{local_routed};
+                 if (parsed.ok && adapt_error.empty() && scheduler && !peers.empty() && !request.routed) {
+@@ -963,7 +1045,7 @@ int main(int argc, char ** argv) {
+                         else std::fprintf(stderr, "tqserve: state owner %s:%u is not a --state-peer: ignored\n", o.host.c_str(), unsigned(o.port));
+                     }
+                 }
+-                if (monitor && parsed.ok) parsed.observation = monitor->begin();
++                if (monitor && parsed.ok && !count_only) parsed.observation = monitor->begin();
+                 if (!adapt_error.empty()) { parsed.ok = false; parsed.error = adapt_error; }
+                 if (parsed.ok && parsed.thinking) {
+                     if (!parsed.budget_set) parsed.thinking_budget = thinking_budget;
+@@ -991,6 +1073,12 @@ int main(int argc, char ** argv) {
+                 if (!parsed.ok) {
+                     status = 400;
+                     body = tqserve::json_error(parsed.error);
++                } else if (count_only) {
++                    // Same rendered messages, tools, reasoning prefix and tokenizer as decode_stream, without generation.
++                    tqserve::DecodeResult r; uint32_t count = 0;
++                    tqserve::prepare(tokenizer, parsed, slot_context, r, count);
++                    if (!r.error.empty()) { status = 400; body = tqserve::json_error(r.error); }
++                    else body = "{\"input_tokens\":" + std::to_string(r.prompt_tokens) + "}";
+                 } else if (parsed.stream) {
+                     send_all(client, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n"
+                                      "Connection: close\r\n\r\n");
+@@ -1146,10 +1234,12 @@ int main(int argc, char ** argv) {
+         scheduler.reset();  // fails queued and running requests so their connection threads can answer
+         for (; inflight > 0;) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+         if (listener >= 0) tqnet::close(listener);
++        if (private_fd >= 0) tqnet::close(private_fd);
+         listener = -1;
+         return 0;
+     } catch (const std::exception & e) {
+         if (listener >= 0) tqnet::close(listener);
++        if (private_fd >= 0) tqnet::close(private_fd);
+         std::cerr << "tqserve: " << e.what() << "\n";
+         return 1;
+     }
