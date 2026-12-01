@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, realpath, rm } from "node:fs/promises";
+import { mkdtemp, mkdir, readdir, readlink, realpath, rm } from "node:fs/promises";
 import { createServer } from "node:net";
 import { networkInterfaces, tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
@@ -15,7 +15,7 @@ const omp = Bun.which("omp"), llama = Bun.which("llama-server");
 assert.ok(omp && llama, "omp and llama-server must be on PATH");
 const repo = resolve(import.meta.dir, ".."), root = await mkdtemp(join(tmpdir(), "ondemand-omp-"));
 const home = join(root, "home"), work = join(root, "work"), agent = join(home, ".omp/agent");
-const env = { HOME: home, PI_CODING_AGENT_DIR: agent, PATH: process.env.PATH, TERM: "xterm-256color", LANG: "C.UTF-8",
+const env = { HOME: home, PI_CODING_AGENT_DIR: agent, TMPDIR: join(root, "tmp"), PATH: process.env.PATH, TERM: "xterm-256color", LANG: "C.UTF-8",
   AGENT_ONDEMAND_DIAGNOSTICS: "1", ...(process.env.LD_LIBRARY_PATH && { LD_LIBRARY_PATH: process.env.LD_LIBRARY_PATH }),
   ...(process.env.CUDA_VISIBLE_DEVICES !== undefined && { CUDA_VISIBLE_DEVICES: process.env.CUDA_VISIBLE_DEVICES }) };
 const version = Bun.spawnSync([omp, "--version"], { env }).stdout.toString().trim();
@@ -43,9 +43,19 @@ async function free(port) {
   return new Promise((res, rej) => { s.once("error", e => e.code === "EADDRINUSE" ? res(false) : rej(e));
     s.listen(port, "127.0.0.1", () => s.close(() => res(true))); });
 }
-async function headless(selector) {
-  const p = Bun.spawn([...flags, "--mode", "json", "--model", selector, "-p", "Delegate the file check."],
-    { cwd: work, env, stdout: "pipe", stderr: "pipe", timeout: 30000 });
+// A port can close before model memory is released. Check for the live
+// executable independently, before tearing down this private PID namespace.
+async function hasLiveEngine(exe) {
+  for (const entry of await readdir("/proc")) {
+    if (!/^\d+$/.test(entry)) continue;
+    try { if (await readlink(`/proc/${entry}/exe`) === exe) return true; }
+    catch (error) { if (error.code !== "ENOENT" && error.code !== "ESRCH") throw error; }
+  }
+  return false;
+}
+async function headless(selector, prompt = "Delegate the file check.", extra = []) {
+  const p = Bun.spawn([...flags, "--mode", "json", "--model", selector, ...extra, "-p", prompt],
+    { cwd: work, env, stdin: "ignore", stdout: "pipe", stderr: "pipe", timeout: 30000 });
   const [out, err, status] = await Promise.all([p.stdout.text(), p.stderr.text(), p.exited]);
   const events = out.trim().split("\n").map(line => JSON.parse(line));
   const trace = err.split("\n").filter(line => line.startsWith('{"source":"agent-ondemand"')).map(line => JSON.parse(line));
@@ -58,7 +68,7 @@ async function until(label, condition, ms = 45000) {
   throw new Error(`Did not observe ${label}. Terminal tail: ${Bun.stripANSI(screen).slice(-2000)}`);
 }
 try {
-  await Promise.all([mkdir(agent, { recursive: true }), mkdir(work)]);
+  await Promise.all([mkdir(agent, { recursive: true }), mkdir(work), mkdir(env.TMPDIR)]);
   await put(agent, "models.yml", { providers: { "stand-in": { baseUrl: `${trap.url.origin}/v1`, api: "openai-completions",
     auth: "none", models: ["parent", "aux"].map(id => ({ id, name: id, contextWindow: 32768, maxTokens: 1024 })) } } });
   await put(agent, "agent-ondemand.yml", { presets: {
@@ -70,7 +80,6 @@ try {
     "bad-inference": { engine: join(import.meta.dir, "fixtures/adapter.js"), executable: process.execPath, model: "reject",
       port: qwenPort, args: [join(root, "rejected.stopped"), "fail"] },
   } });
-  await Bun.write(join(work, "proof.txt"), first); await Bun.write(join(work, "next.txt"), follow);
   await put(agent, "config.yml", config(false));
   const mixed = await headless("stand-in/parent");
   assert.equal(mixed.status, 0);
@@ -79,6 +88,42 @@ try {
   assert.ok(primary >= 2); assert.equal(auxiliary, 0); assert.equal(mixed.trace.length, 0);
   console.log("Mixed route: native task refused; no auxiliary completion or engine startup.");
 
+  // Keep the normal settings online. Only this fresh print-mode process receives the offline overlay.
+  const overlay = join(root, "offline.yml");
+  await Bun.write(overlay, JSON.stringify({ models: { offline: true }, retry: { modelFallback: false },
+    compaction: { enabled: false }, task: { workerThreads: 0 } }));
+  const source = "// Remaining seats = capacity minus reserved. Example: capacity 12, reserved 5.\nexport function seats(capacity, reserved) {\n  return capacity + reserved;\n}\n";
+  const input = join(work, "seats.js");
+  await Bun.write(input, source);
+  const before = primary;
+  assert.ok(await free(qwenPort));
+  const review = await headless("ondemand/qwen",
+    "Read seats.js. Review its arithmetic. Give the faulty line as seats.js:<line>, the corrected JavaScript expression, and the expected number for the example. One sentence; no edits.",
+    ["--config", overlay, "--tools", "read", "--no-session", "--max-time", "30"]);
+  assert.equal(review.status, 0);
+  const messages = review.events.filter(e => e.type === "message_end").map(e => e.message);
+  const replies = messages.filter(m => m.role === "assistant");
+  assert.ok(replies.every(m => m.provider === "ondemand" && m.model === "qwen"));
+  const reads = messages.filter(m => m.role === "toolResult");
+  assert.ok(reads.length && reads.every(m => m.toolName === "read" && !m.isError));
+  assert.ok(reads.some(m => JSON.stringify(m.content).includes("return capacity + reserved;")));
+  const final = replies.at(-1);
+  assert.equal(final?.stopReason, "stop");
+  const finding = final.content.filter(c => c.type === "text").map(c => c.text).join(" ").trim();
+  assert.match(finding, /seats\.js:3\b/); assert.match(finding, /capacity\s*-\s*reserved/); assert.match(finding, /\b7\b/);
+  const ready = review.trace.find(e => e.event === "ready" && e.provider === "ondemand" && e.model === "qwen" && e.port === qwenPort);
+  assert.equal(ready?.verifiedModel, basename(model)); // The adapter refuses readiness without full GPU layer offload.
+  const turn = review.trace.filter(e => e.id === ready.id);
+  assert.ok(turn.some(e => e.event === "inference-end" && e.outcome === "completed"));
+  const shutdown = turn.find(e => e.event === "shutdown");
+  if (shutdown) assert.notEqual(shutdown.outcome, "failed");
+  const exe = await realpath(llama);
+  await until("headless engine exit and port release", async () => !(await hasLiveEngine(exe)) && await free(qwenPort), 5000);
+  assert.equal(await Bun.file(input).text(), source);
+  assert.equal(primary, before); assert.equal(auxiliary, 0);
+  console.log(`Headless stdout: ${finding}\nVerified ${ready.verifiedModel} on GPU; engine exited and port ${qwenPort} released (shutdown record: ${shutdown?.outcome ?? "not emitted"}).`);
+
+  await Bun.write(join(work, "proof.txt"), first); await Bun.write(join(work, "next.txt"), follow);
   await put(agent, "config.yml", config(true));
   const previousPrimary = primary;
   for (const [id, stage, duration] of [["bad-launch", "startup-end", "startupMs"], ["bad-inference", "inference-end", "inferenceMs"]]) {

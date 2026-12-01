@@ -62,7 +62,7 @@ The plugin supplies the exact model, loopback listener and private socket, web U
 
 ## Run with OMP 19.4.0
 
-**Hosted parent → local worker is blocked on OMP 19.4.0**, even with an explicitly approved `task` model. The worker's main model selection does not constrain the parent's task-label request. The label can contain the assignment. Neither selecting `ondemand/qwen` nor turning off retry fallback fixes that. See the [release-source findings and upstream proposal](docs/mixed-provider.md).
+**Native `task` delegation from a hosted parent to a local worker is blocked on OMP 19.4.0**, even with an explicitly approved `task` model. The worker's main model selection does not constrain the parent's task-label request. The label can contain the assignment. Neither selecting `ondemand/qwen` nor turning off retry fallback fixes that. For the reason and proposed fix, see the [upstream proposal](docs/mixed-provider.md). For an interim workflow, use the [headless CLI](#headless-review-from-a-hosted-session).
 
 Use an offline `ondemand` parent and an exact `ondemand` preset for each worker. A parent holds its port while waiting for tools, so its worker must use a different port. Sibling workers may share a port and take turns. Other providers' ordinary tasks are not blocked by this extension.
 
@@ -92,6 +92,37 @@ The extension stops its owned server at the end of the active turn or on cancell
 
 For lifecycle diagnostics, set `AGENT_ONDEMAND_DIAGNOSTICS=1` before starting OMP. The plugin writes JSON records to stderr with a per-turn ID, provider, preset and port. `starting` reports queue wait; `ready` reports the verified model and startup time. `inference-end` times the local request through stream completion, not just response headers. `shutdown` distinguishes normal stop, forced kill, an already exited engine, failure and no process started. These records do not include prompts, generated text, credentials or raw engine logs. Diagnostics are off by default.
 
+## Headless review from a hosted session
+
+A hosted agent with shell access to the GPU machine can invoke a **separate `omp -p` process**. The new process starts a fresh local session with the [offline settings above](#run-with-omp-1940); the caller's session stays online. This is a CLI call that returns stdout, not a native `task`: it does not create a worker in the caller's Agent Hub or inherit its conversation.
+
+For a bounded review, prepare a directory containing only the file to review (here, `seats.js`). From that directory, run the following in Bash with `jq` installed. Change `qwen` to your preset key and the extension path to your checkout. Only the final finding goes to stdout; tool results can include the full file, so do not return the raw JSON stream to the hosted caller.
+
+```sh
+review_log=$(mktemp)
+(
+  set -eo pipefail
+  preset=qwen
+  run_tmp=$(mktemp -d)
+  trap 'rm -rf -- "$run_tmp"' EXIT
+  TMPDIR="$run_tmp" AGENT_ONDEMAND_DIAGNOSTICS=1 \
+  omp --cwd "$PWD" --config "$HOME/.omp/agent/agent-ondemand-offline.yml" \
+  --no-extensions --extension "$HOME/projects/agent-ondemand" \
+  --model "ondemand/$preset" --thinking off --no-prewalk --tools read \
+  --max-time 60 --no-session --no-title --no-context-files --no-skills --no-rules --no-lsp \
+  --mode json -p 'Read seats.js. Review its arithmetic. Report the faulty line, corrected expression, and expected result for the example in the file. One sentence; no edits.' \
+  </dev/null 2>"$review_log" |
+  jq -ers --arg id "$preset" '
+    map(select(.type == "message_end" and .message.role == "assistant") | .message) | last
+    | select(.provider == "ondemand" and .model == $id and .stopReason == "stop")
+    | [.content[] | select(.type == "text") | .text] | join("\n") | select(length > 0)'
+)
+```
+
+Treat a nonzero pipeline status as a failed review; do not retry with a hosted model. Inspect `$review_log` locally for `ready` (exact GGUF and full GPU layer offload) and `inference-end`, then delete it when no longer needed. On OMP 19.4.0, print mode can exit before the plugin writes `shutdown` or removes its temporary socket directory. The example cleans up only its own `TMPDIR`. The live check verifies engine exit and port release independently of the log. Separate CLI processes do not share a port queue; run calls using the same port sequentially.
+
+**Local inference is not strict local-only processing.** Anything returned to the hosted agent can enter its next provider request. If the report must stay private, redirect the final stdout to an access-controlled local file instead; do not send it or the logs back. `--tools read` and a clean working directory reduce exposure but are not a filesystem sandbox. The [integration check](#local-development) uses a temporary home without provider credentials and a loopback-only network.
+
 ## Engine adapters
 
 `engine` can also name an absolute path to a trusted JavaScript module. An adapter runs with OMP's OS permissions. Version 3 receives the flattened `preset.args` and exposes:
@@ -116,6 +147,6 @@ On Linux with user/network namespaces enabled, `ip`, OMP 19.4.0, a GPU-enabled `
 AGENT_ONDEMAND_SMOKE_MODEL=/absolute/path/to/qwen.gguf bun run test:omp
 ```
 
-The check uses a temporary OMP home and a loopback-only network, not your accounts or settings. It exercises the native mixed-route refusal with a simulated non-local provider, startup and inference errors, a real offline llama.cpp worker, and a follow-up and cancellation in Agent Hub. The ordinary `bun test` command needs neither OMP nor a GPU.
+The check uses a temporary OMP home and a loopback-only network, not your accounts or settings. It exercises the mixed-provider guard, a headless file review using a separate offline overlay, startup and inference errors, and a real offline worker followed by an Agent Hub follow-up and cancellation. For the review it checks the delivered finding, verified model, engine shutdown and port release. The ordinary `bun test` command needs neither OMP nor a GPU.
 
 For a one-session trial **without installing**, run the command in [Run with OMP 19.4.0](#run-with-omp-1940) from the checkout and add `--extension .`. Omit that flag if you already linked the plugin.
