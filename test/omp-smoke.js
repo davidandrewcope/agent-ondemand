@@ -18,8 +18,11 @@ const home = join(root, "home"), work = join(root, "work"), agent = join(home, "
 const env = { HOME: home, PI_CODING_AGENT_DIR: agent, TMPDIR: join(root, "tmp"), PATH: process.env.PATH, TERM: "xterm-256color", LANG: "C.UTF-8",
   AGENT_ONDEMAND_DIAGNOSTICS: "1", ...(process.env.LD_LIBRARY_PATH && { LD_LIBRARY_PATH: process.env.LD_LIBRARY_PATH }),
   ...(process.env.CUDA_VISIBLE_DEVICES !== undefined && { CUDA_VISIBLE_DEVICES: process.env.CUDA_VISIBLE_DEVICES }) };
-const version = Bun.spawnSync([omp, "--version"], { env }).stdout.toString().trim();
-assert.equal(version, "omp/19.4.0");
+const banner = Bun.spawnSync([omp, "--version"], { env });
+assert.equal(banner.exitCode, 0);
+const version = banner.stdout.toString().trim();
+if (process.env.AGENT_ONDEMAND_TEST_OMP_VERSION) assert.equal(version, `omp/${process.env.AGENT_ONDEMAND_TEST_OMP_VERSION}`);
+console.log(`Testing ${version} at ${omp}`);
 const flags = [omp, "--cwd", work, "--no-extensions", "--extension", repo, "--no-context-files", "--no-title",
   "--no-prewalk", "--no-skills", "--no-rules", "--no-lsp", "--thinking", "off", "--session-dir", join(root, "sessions")];
 const qwenPort = 38081, stopped = join(root, "parent.stopped");
@@ -81,12 +84,26 @@ try {
       port: qwenPort, args: [join(root, "rejected.stopped"), "fail"] },
   } });
   await put(agent, "config.yml", config(false));
+  const listing = Bun.spawn([omp, "models", "ondemand", "--no-extensions", "--extension", repo, "--json"],
+    { env, cwd: work, stdin: "ignore", stdout: "pipe", stderr: "pipe", timeout: 15000 });
+  const [catalog, diagnostics, status] = await Promise.all([listing.stdout.text(), listing.stderr.text(), listing.exited]);
+  assert.equal(status, 0, diagnostics);
+  const registered = JSON.parse(catalog).models.find(m => m.selector === "ondemand/qwen");
+  assert.equal(registered?.contextWindow, 32768, diagnostics); assert.equal(registered.maxTokens, 512);
+  assert.ok(!diagnostics.includes('"event":"starting"') && await free(qwenPort));
+  console.log("Catalog: local preset registered with the configured limits; no engine started.");
   const mixed = await headless("stand-in/parent");
   assert.equal(mixed.status, 0);
   const task = mixed.events.find(e => e.type === "message_end" && e.message.toolName === "task")?.message;
   assert.ok(task?.isError && JSON.stringify(task.content).includes("cannot confine task labels"), JSON.stringify(task?.content));
   assert.ok(primary >= 2); assert.equal(auxiliary, 0); assert.equal(mixed.trace.length, 0);
   console.log("Mixed route: native task refused; no auxiliary completion or engine startup.");
+  const priorPrimary = primary;
+  const online = await headless("ondemand/qwen");
+  const refusal = online.events.find(e => e.type === "message_end" && e.message.role === "assistant")?.message;
+  assert.equal(refusal?.stopReason, "error"); assert.ok(refusal.errorMessage.includes("models.offline=true"), refusal.errorMessage);
+  assert.equal(online.trace.length, 0); assert.equal(primary, priorPrimary); assert.equal(auxiliary, 0);
+  console.log("Online local inference: refused without startup or fallback.");
 
   // Keep the normal settings online. Only this fresh print-mode process receives the offline overlay.
   const overlay = join(root, "offline.yml");

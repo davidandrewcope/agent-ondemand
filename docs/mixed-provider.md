@@ -1,6 +1,6 @@
 # Proposal: confine inference for one explicitly selected native worker
 
-**Status:** Not an OMP feature. `agent-ondemand` refuses a hosted parent on OMP 19.4.0. This proposal does not change the parent’s settings, install a second agent loop or require a fork at runtime.
+**Status:** Not an OMP feature in either [verified release](omp-compatibility.md). `agent-ondemand` refuses native delegation from a hosted parent on both. This proposal does not change the parent’s settings, install a second agent loop or require a fork at runtime.
 
 ## Two different guarantees
 

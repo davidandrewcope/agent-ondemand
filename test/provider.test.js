@@ -13,16 +13,95 @@ const presets = parseConfig(`presets:
 `);
 const settings = new Map([["models.offline", true], ["compaction.enabled", false], ["retry.modelFallback", false], ["task.workerThreads", 0]]);
 
-async function bind(selected = presets, host = {}, values = settings) {
-  const handlers = new Map();
+function fixtureHost(values = settings) {
+  const handlers = new Map(), cleanups = new Set();
   let provider;
-  await bindProvider({
-    pi: { VERSION: "19.4.0", settings: { rawValue: key => values.get(key.segments.join(".")) } },
+  const api = {
+    pi: { VERSION: "19.4.0", getAgentDir: tmpdir, settings: { rawValue: key => values.get(key.segments.join(".")) } },
     on: (event, handler) => handlers.set(event, handler),
     registerProvider: (id, config) => { provider = { id, ...config }; },
-  }, selected, host);
-  return { handlers, provider };
+  };
+  const helpers = { ...wireHost, registerCleanup(_name, callback) {
+    cleanups.add(callback);
+    return () => cleanups.delete(callback);
+  } };
+  return { api, helpers, handlers, get provider() { return provider; } };
 }
+
+async function bind(selected = presets, host, values = settings) {
+  const bound = fixtureHost(values);
+  const reason = await bindProvider(bound.api, () => ({ ...bound.helpers, ...host }), selected);
+  if (reason) throw new Error(reason);
+  return bound;
+}
+
+test.each(["19.4.0", "19.4.1"])("verified OMP %s advertises presets even in an online session", async version => {
+  const b = fixtureHost(new Map());
+  b.api.pi.VERSION = version;
+  await bindProvider(b.api, () => b.helpers, presets);
+  expect(b.provider.models.map(m => m.id)).toContain("worker");
+  expect(b.handlers.get("before_subagent_spawn")({ patterns: ["ondemand/worker"] }, { model: { provider: "openai" } })).toMatchObject({ block: true });
+});
+
+test.each([undefined, "19.3.0", "19.4.2", "19.5.0", "19.4.1-rc.1", "19.4.1+custom"])(
+  "an unverified OMP (%s) cannot advertise a model or delegate to it", async version => {
+    const b = fixtureHost();
+    b.api.pi.VERSION = version;
+    const reason = await bindProvider(b.api, () => { throw new Error("unexpected host import"); }, presets);
+    expect(reason).toContain("Unverified OMP version");
+    expect(b.provider).toBeUndefined();
+    const spawn = b.handlers.get("before_subagent_spawn");
+    expect(spawn({ patterns: ["ondemand/worker"] }, { model: { provider: "openai" } })).toEqual({ block: true, reason });
+    expect(spawn({ patterns: ["openai/other"] }, { model: { provider: "openai" } })).toBeUndefined();
+  },
+);
+
+test.each([
+  ["extension.registerProvider", b => { delete b.api.registerProvider; }],
+  ["pi.getAgentDir", b => { delete b.api.pi.getAgentDir; }],
+  ["pi.settings.rawValue", b => { delete b.api.pi.settings.rawValue; }],
+  ["createAssistantMessageEventStream", b => { delete b.helpers.createAssistantMessageEventStream; }],
+  ["streamOpenAICompletions", b => { delete b.helpers.streamOpenAICompletions; }],
+  ["postmortem.register", b => { delete b.helpers.registerCleanup; }],
+])("a verified release missing %s cannot register a working provider", async (name, remove) => {
+  const b = fixtureHost();
+  remove(b);
+  const reason = await bindProvider(b.api, () => b.helpers, presets);
+  expect(reason).toContain(`Missing required OMP API:`);
+  expect(reason).toContain(name);
+  expect(b.provider).toBeUndefined();
+  expect(b.handlers.get("before_subagent_spawn")({ patterns: ["ondemand/worker"] }, { model: { provider: "ondemand" } })).toEqual({ block: true, reason });
+});
+
+test("without the event API, activation fails before registration", async () => {
+  const b = fixtureHost();
+  delete b.api.on;
+  await expect(bindProvider(b.api, () => b.helpers, presets)).rejects.toThrow("extension.on");
+  expect(b.provider).toBeUndefined();
+});
+
+test("an unavailable host module leaves only the local spawn denial", async () => {
+  const b = fixtureHost();
+  const reason = await bindProvider(b.api, () => { throw new Error("missing transport module"); }, presets);
+  expect(reason).toContain("missing transport module");
+  expect(b.provider).toBeUndefined();
+  expect(b.handlers.get("before_subagent_spawn")({ patterns: ["ondemand/worker"] }, { model: { provider: "openai" } })).toEqual({ block: true, reason });
+});
+
+test.each([...settings.keys()])("worker dispatch refuses an absent %s", async key => {
+  const values = new Map(settings);
+  values.delete(key);
+  const b = await bind(presets, undefined, values);
+  const spawn = b.handlers.get("before_subagent_spawn"), worker = { patterns: ["ondemand/worker"] }, ctx = { model: { provider: "ondemand", id: "driver" } };
+  expect(spawn(worker, ctx)).toMatchObject({ block: true, reason: expect.stringContaining(key) });
+});
+
+test("a settings read failure explicitly blocks native dispatch", async () => {
+  const b = await bind();
+  b.api.pi.settings.rawValue = () => { throw new Error("settings unavailable"); };
+  const decision = b.handlers.get("before_subagent_spawn")({ patterns: ["ondemand/worker"] }, { model: { provider: "ondemand", id: "driver" } });
+  expect(decision).toMatchObject({ block: true, reason: expect.stringContaining("cannot read") });
+});
 
 test("unsafe native delegation is blocked before OMP can generate a task label", async () => {
   const { handlers, provider } = await bind();
@@ -33,6 +112,7 @@ test("unsafe native delegation is blocked before OMP can generate a task label",
   expect(spawn({ patterns: ["ondemand/shared"] }, { model: { provider: "ondemand", id: "driver" } })).toMatchObject({
     block: true, reason: expect.stringContaining("parent's port 8080"),
   });
+  expect(spawn({}, { model: { provider: "ondemand", id: "driver" } })).toMatchObject({ block: true });
   expect(spawn({ patterns: ["ondemand/worker"] }, { model: { provider: "ondemand", id: "driver" } })).toBeUndefined();
   expect(spawn({ patterns: ["ondemand/worker", "openai/backup"] }, { model: { provider: "ondemand", id: "driver" } })).toMatchObject({ block: true });
   expect(spawn({ patterns: ["openai/model"] }, { model: { provider: "openai" } })).toBeUndefined();
@@ -84,6 +164,13 @@ function send({ provider, handlers }, body, context = {}, sessionId = "spawn") {
     sessionId, onPayload: payload => handlers.get("before_provider_request")({ payload }, { model, isIdle: () => false }),
   }).result();
 }
+
+test("missing exit registration handle cannot authorize this or the next request", async () => {
+  const b = await bind(presets, { registerCleanup: () => undefined });
+  for (let i = 0; i < 2; i++) {
+    await expect(send(b, { messages: [] })).rejects.toThrow("cleanup registration handle");
+  }
+});
 
 test("local inference receives OMP messages and tools but not overrides of engine tuning", async () => {
   const fields = {

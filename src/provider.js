@@ -1,4 +1,5 @@
-import { loadAdapter } from "./config.js";
+import { absolutePath, loadAdapter, loadConfig } from "./config.js";
+import { loadCompatibleHost } from "./compatibility.js";
 import { EngineQueue } from "./launcher.js";
 
 const PROVIDER = "ondemand";
@@ -27,10 +28,14 @@ const agentRequestFields = new Set([
 const isLocal = model => model?.provider === PROVIDER;
 
 function missingPolicy(pi) {
-  if (pi.pi.VERSION !== "19.4.0") return "This OMP version has not been verified for local-only routing.";
-  const settings = pi.pi.settings;
-  const missing = Object.entries(policy).filter(([id, value]) =>
-    settings.rawValue({ segments: id.split("."), definition: {} }) !== value);
+  let missing;
+  try {
+    const settings = pi.pi.settings;
+    missing = Object.entries(policy).filter(([id, value]) =>
+      settings.rawValue({ segments: id.split("."), definition: {} }) !== value);
+  } catch {
+    return "On-Demand Models cannot read OMP's active routing settings.";
+  }
   return missing.length === 0 ? undefined
     : `On-Demand Models requires an offline OMP session: ${missing.map(([id, value]) => `${id}=${value}`).join(", ")}.`;
 }
@@ -53,7 +58,46 @@ function closeRun(run) {
   })().finally(() => run.unregisterExit?.());
 }
 
-export async function bindProvider(pi, presets, host) {
+function registerSpawnGuard(pi, specs, disabledReason) {
+  pi.on("before_subagent_spawn", (event, ctx) => {
+    const patterns = event?.patterns;
+    if (!Array.isArray(patterns) || !patterns.every(pattern => typeof pattern === "string")) {
+      return { block: true, reason: "OMP did not supply the worker's model routes." };
+    }
+    const parent = ctx?.model;
+    const localRoute = patterns.some(pattern => pattern.startsWith(`${PROVIDER}/`));
+    if (!localRoute && !isLocal(parent)) return;
+    if (disabledReason) return { block: true, reason: disabledReason };
+    if (!isLocal(parent)) return { block: true, reason:
+      "OMP cannot confine task labels and auxiliary inference to a local worker under another provider. Use an offline ondemand parent." };
+    const reason = missingPolicy(pi);
+    if (reason) return { block: true, reason };
+    const id = patterns[0]?.slice(PROVIDER.length + 1).split(":", 1)[0];
+    if (!localRoute || patterns.length !== 1 || !specs.has(id)) {
+      return { block: true, reason: "A local parent must delegate to one exact ondemand/<preset> model, with no fallback." };
+    }
+    const port = specs.get(id).preset.port;
+    if (!specs.has(parent.id)) return { block: true, reason: "Cannot verify the parent preset's port." };
+    if (port === specs.get(parent.id).preset.port) {
+      return { block: true, reason: `Worker preset ${id} uses its parent's port ${port}. Choose a preset on a different port.` };
+    }
+  });
+}
+
+export async function bindProvider(pi, loadHelpers, presets) {
+  let host;
+  try {
+    host = await loadCompatibleHost(pi, loadHelpers);
+  } catch (error) {
+    const reason = `On-Demand Models disabled: ${error.message}`;
+    if (typeof pi?.on !== "function") throw new Error(reason, { cause: error });
+    // A factory that throws is discarded by OMP. Retain a denial for local
+    // spawn patterns when possible, even though we advertise no models.
+    registerSpawnGuard(pi, undefined, reason);
+    return reason;
+  }
+  presets ??= await loadConfig(absolutePath(pi.pi.getAgentDir(), "OMP agent directory"));
+  if (!presets.size) return;
   const specs = new Map();
   for (const [id, preset] of presets) {
     try {
@@ -80,40 +124,24 @@ export async function bindProvider(pi, presets, host) {
   }
 
   pi.on("before_provider_request", ({ payload }, ctx) => {
-    if (payload?.[requestOwner] !== true || !isLocal(ctx.model) || ctx.isIdle()) return;
+    if (payload?.[requestOwner] !== true || !isLocal(ctx?.model) || typeof ctx.isIdle !== "function" || ctx.isIdle() !== false) return;
     // Agent Hub wake turns can use a different provider session ID. Bind to the
     // session that owns the request hook, not to OMP's provider cache identity.
     if (!run) {
       const model = ctx.model.id;
       const trace = lifecycleTrace(model, specs.get(model)?.preset.port);
-      run = { presetId: model, cwd: ctx.cwd, ui: ctx.hasUI ? ctx.ui : undefined,
+      const owned = { presetId: model, cwd: ctx.cwd, ui: ctx.hasUI ? ctx.ui : undefined,
         checkPolicy: () => missingPolicy(pi), controller: new AbortController(), trace };
-      const owned = run;
-      owned.unregisterExit = host.onProcessExit?.(() => closeRun(owned));
+      owned.unregisterExit = host.registerCleanup("agent-ondemand", () => closeRun(owned), { exitOnly: true });
+      if (typeof owned.unregisterExit !== "function") throw new Error("OMP did not return a cleanup registration handle.");
+      run = owned;
     }
     return { ...payload, [requestOwner]: run };
   });
   pi.on("agent_end", finish);
   pi.on("session_shutdown", finish);
   pi.on("session_switch", finish);
-  pi.on("before_subagent_spawn", (event, ctx) => {
-    const routes = event.patterns.filter(pattern => pattern.startsWith(`${PROVIDER}/`));
-    if (routes.length === 0 && !isLocal(ctx.model)) return;
-    if (!isLocal(ctx.model)) return { block: true, reason:
-      "OMP 19.4 cannot confine task labels and auxiliary inference to a local worker under another provider. Use an offline ondemand parent." };
-    const reason = missingPolicy(pi);
-    if (reason) return { block: true, reason };
-    const [route] = routes;
-    const id = route?.slice(PROVIDER.length + 1).split(":", 1)[0];
-    if (event.patterns.length !== 1 || routes.length !== 1 || !specs.has(id)) {
-      return { block: true, reason: "A local parent must delegate to one exact ondemand/<preset> model, with no fallback." };
-    }
-    const port = specs.get(id).preset.port;
-    const parentPort = specs.get(ctx.model.id)?.preset.port;
-    if (port === parentPort) {
-      return { block: true, reason: `Worker preset ${id} uses its parent's port ${port}. Choose a preset on a different port.` };
-    }
-  });
+  registerSpawnGuard(pi, specs);
   pi.on("session_before_compact", (_event, ctx) => isLocal(ctx.model) ? { cancel: true } : undefined);
   pi.on("session_before_tree", (_event, ctx) => isLocal(ctx.model) ? { cancel: true } : undefined);
 
@@ -132,7 +160,7 @@ export async function bindProvider(pi, presets, host) {
       return output;
 
       async function dispatch(model, context, options) {
-        if (!options?.onPayload) throw new Error("On-Demand Models does not start for auxiliary model requests.");
+        if (typeof options?.onPayload !== "function") throw new Error("On-Demand Models does not start for auxiliary model requests.");
         let owner, engine, requestSignal, inferenceStart;
         function endInference(outcome) {
           if (inferenceStart === undefined) return;

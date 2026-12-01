@@ -4,9 +4,15 @@ An OMP extension that starts local inference engines on demand. Each preset appe
 
 **Ports control concurrency.** In the example below, OMP can run `qwen` on port `8080` and `small-coder` on `8081` at the same time if both models fit. Give them the same port instead, and OMP can still request both agents, but only one engine runs at a time. The second waits until the first stops. This first-in, first-out queue is intentional and applies within one OMP process. Cancelling a queued run leaves the active engine alone. A port occupied by an unrelated listener or another OMP process is refused, not shared.
 
+## OMP compatibility
+
+**Verified: OMP 19.4.0 and 19.4.1 on Linux x86-64.** These are exact releases, not a `19.4.x` range. An unverified release or missing required API disables the provider before it advertises models or starts an engine. API presence alone cannot prove that OMP blocks a spawn before generating its label, confines inference to the selected provider, or waits for cleanup.
+
+See the [host dependencies, qualification results and procedure](docs/omp-compatibility.md). A verified version still requires the offline settings below. Neither release permits native hosted-parent → on-demand worker delegation.
+
 ## Permanent installation from a local checkout
 
-With OMP 19.4.0, run this once **from the root of this checkout** (the directory containing `package.json`):
+With a verified OMP release, run this once **from the root of this checkout** (the directory containing `package.json`):
 
 ```sh
 omp install "$PWD"
@@ -15,9 +21,9 @@ omp plugin list
 
 A local path tells OMP to link the checkout for your user. Keep the checkout at that path. OMP loads `src/index.js` directly, so you do not need to build `dist`, publish an npm package, or pass `--extension` on each launch.
 
-On Linux, engine launch requires Python 3.9+ (standard library including `ctypes`), kernel pidfd support and `/proc/thread-self/children`. If ownership cannot be established, launch fails rather than starting an unprotected engine. No Python packages or background service need to be installed.
+On Linux, engine launch requires Python 3.9+ with `ctypes`, kernel support and permission for `pidfd_open` and `prctl(PR_SET_CHILD_SUBREAPER)`, and readable `/proc/thread-self/children`. If ownership cannot be established, launch fails rather than starting an unprotected engine. No Python packages or background service need to be installed.
 
-Keep your existing [presets](#presets), or create `~/.omp/agent/agent-ondemand.yml` with at least one preset. The plugin does not install an inference engine or download models. Restart OMP from any project and open `/model`. A preset named `qwen` should appear as `ondemand/qwen`. Listing the models does not start a server. To run inference, use the [offline session settings](#run-with-omp-1940) below.
+Keep your existing [presets](#presets), or create `~/.omp/agent/agent-ondemand.yml` with at least one preset. The plugin does not install an inference engine or download models. Restart OMP from any project and open `/model`. A preset named `qwen` should appear as `ondemand/qwen`. Listing the models does not start a server. To run inference, use the [offline session settings](#run-an-offline-omp-session) below.
 
 **Update:** For a Git checkout, run `git pull --ff-only` in the linked directory, then restart OMP. No reinstall is needed. OMP loads uncommitted local edits too. **Uninstall:** Run `omp plugin uninstall agent-ondemand`, then restart OMP. You can keep your presets for a later reinstall.
 
@@ -62,9 +68,9 @@ The plugin supplies the exact model, loopback listener and private socket, web U
 
 **Migrating:** Move `options.maxTokens` to the preset's `maxTokens`. Replace `options.contextSize`, `options.devices`, and `options.chatTemplateKwargs` with native arguments such as `[--ctx-size, "8192"]`, `[--device, "CUDA0,CUDA1"]`, and `[--chat-template-kwargs, '{"enable_thinking":false}']`. Remove the `options` mapping. For older reviewer configs, also remove `enableTool` and rename `reviewTimeoutMs` to `requestTimeoutMs`. There is no separate review command or tool.
 
-## Run with OMP 19.4.0
+## Run an offline OMP session
 
-**Native `task` delegation from a hosted parent to a local worker is blocked on OMP 19.4.0**, even with an explicitly approved `task` model. The worker's main model selection does not constrain the parent's task-label request. The label can contain the assignment. Neither selecting `ondemand/qwen` nor turning off retry fallback fixes that. For the reason and proposed fix, see the [upstream proposal](docs/mixed-provider.md). For an interim workflow, use the [headless CLI](#headless-review-from-a-hosted-session).
+**Native `task` delegation from a hosted parent to a local worker is blocked**, even with an explicitly approved `task` model. The worker's main model selection does not constrain the parent's task-label request. The label can contain the assignment. Neither selecting `ondemand/qwen` nor turning off retry fallback fixes that. For the reason and proposed fix, see the [upstream proposal](docs/mixed-provider.md). For an interim workflow, use the [headless CLI](#headless-review-from-a-hosted-session).
 
 Use an offline `ondemand` parent and an exact `ondemand` preset for each worker. A parent holds its port while waiting for tools, so its worker must use a different port. Sibling workers may share a port and take turns. Other providers' ordinary tasks are not blocked by this extension.
 
@@ -100,7 +106,7 @@ An `owned-tree` shutdown receipt means OMP received that confirmation; `failed` 
 
 ## Headless review from a hosted session
 
-A hosted agent with shell access to the GPU machine can invoke a **separate `omp -p` process**. The new process starts a fresh local session with the [offline settings above](#run-with-omp-1940); the caller's session stays online. This is a CLI call that returns stdout, not a native `task`: it does not create a worker in the caller's Agent Hub or inherit its conversation.
+A hosted agent with shell access to the GPU machine can invoke a **separate `omp -p` process**. The new process starts a fresh local session with the [offline settings above](#run-an-offline-omp-session); the caller's session stays online. This is a CLI call that returns stdout, not a native `task`: it does not create a worker in the caller's Agent Hub or inherit its conversation.
 
 For a bounded review, prepare a directory containing only the file to review (here, `seats.js`). From that directory, run the following in Bash with `jq` installed. Change `qwen` to your preset key and the extension path to your checkout. Only the final finding goes to stdout; tool results can include the full file, so do not return the raw JSON stream to the hosted caller.
 
@@ -147,9 +153,9 @@ bun test
 bun run build
 ```
 
-On Linux, `bun run test:lifecycle` exercises native OMP headless completion, `SIGTERM` and `SIGKILL` during startup, inference and tool use, engine crash and RPC cancellation with fixture engines. It needs OMP 19.4.0, Python, `ip` and user/PID/network namespaces, but no GPU or credentials. The observer checks exact process handles, reaping, port rebinding and socket/workspace removal **before** test cleanup or namespace exit. An unrelated live listener must survive every case.
+On Linux, `bun run test:lifecycle` exercises native OMP headless completion, `SIGTERM` and `SIGKILL` during startup, inference and tool use, engine crash and RPC cancellation with fixture engines. It needs a verified OMP release, Python, `ip` and user/PID/network namespaces, but no GPU or credentials. The observer checks exact process handles, reaping, port rebinding and socket/workspace removal **before** test cleanup or namespace exit. An unrelated live listener must survive every case.
 
-On Linux with user/network namespaces enabled, `ip`, OMP 19.4.0, a GPU-enabled `llama-server`, and a local tool-capable Qwen GGUF, run the bounded integration check:
+On Linux with user/network namespaces enabled, `ip`, a verified OMP release, a GPU-enabled `llama-server`, and a local tool-capable Qwen GGUF, run the bounded integration check:
 
 ```sh
 AGENT_ONDEMAND_SMOKE_MODEL=/absolute/path/to/qwen.gguf bun run test:omp
@@ -157,4 +163,4 @@ AGENT_ONDEMAND_SMOKE_MODEL=/absolute/path/to/qwen.gguf bun run test:omp
 
 The check uses a temporary OMP home and a loopback-only network, not your accounts or settings. It exercises the mixed-provider guard, a headless file review using a separate offline overlay, startup and inference errors, and a real offline worker followed by an Agent Hub follow-up and cancellation. For the review it checks the delivered finding, verified model, engine shutdown and port release. The ordinary `bun test` command needs neither OMP nor a GPU.
 
-For a one-session trial **without installing**, run the command in [Run with OMP 19.4.0](#run-with-omp-1940) from the checkout and add `--extension .`. Omit that flag if you already linked the plugin.
+For a one-session trial **without installing**, run the [offline session command](#run-an-offline-omp-session) from the checkout and add `--extension .`. Omit that flag if you already linked the plugin.

@@ -165,6 +165,10 @@ if __name__ == '__main__':
     cases = [('complete', 'normal'), ('escaped', 'KILL')]
     cases += [(p, s) for s in ('TERM', 'KILL', 'crash', 'abort') for p in ('startup', 'inference', 'tool')]
     with tempfile.TemporaryDirectory(prefix='aod-life-') as root:
+        version = subprocess.check_output([OMP, '--version'], text=True, env={'HOME': root, 'PATH': os.environ['PATH']}).strip()
+        if expected := os.environ.get('AGENT_ONDEMAND_TEST_OMP_VERSION'):
+            assert version == 'omp/' + expected, (OMP, version, expected)
+        print(f'Testing {version} at {OMP}', flush=True)
         sentinel = subprocess.Popen([BUN, str(FIXTURES / 'lifecycle-engine.js'), '--listener', str(PORT + 1)], stdout=subprocess.PIPE)
         try:
             assert sentinel.stdout.readline().strip() == b'listening'
