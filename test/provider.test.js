@@ -133,6 +133,31 @@ test("the catalog uses the native context and the preset output limit", async ()
   await expect(bind(parseConfig(config.replace("1024", "32768")))).rejects.toThrow("smaller than the context window");
 });
 
+test("omits unavailable presets without hiding a qualified sibling or authorizing stale selectors", async () => {
+  const config = parseConfig(`presets:
+  dense: {executable: /never-started/llama-server, model: /not-loaded/dense.gguf}
+  other-maya: {engine: maya, executable: /never-started/.venv/bin/python, model: /not-loaded/other.gguf}`);
+  const { provider, handlers } = await bind(config);
+  expect(provider.models.map(m => m.id)).toEqual(["dense"]);
+  const model = { id: "other-maya", provider: "ondemand" };
+  await expect(provider.stream(model, {}, {}).result()).rejects.toThrow("preset other-maya is not available");
+  expect(handlers.get("before_subagent_spawn")({ patterns: ["ondemand/other-maya"] }, {
+    model: { provider: "ondemand", id: "dense" },
+  })).toMatchObject({ block: true });
+});
+
+test("a config with only an unavailable preset still refuses local delegation", async () => {
+  const { provider, handlers } = await bind(parseConfig(`presets:
+  other-maya: {engine: maya, executable: /never-started/.venv/bin/python, model: /not-loaded/other.gguf}`));
+  expect(provider).toBeUndefined();
+  for (const event of ["session_before_compact", "session_before_tree"]) {
+    expect(handlers.get(event)({}, { model: { provider: "ondemand", id: "other-maya" } })).toEqual({ cancel: true });
+  }
+  expect(handlers.get("before_subagent_spawn")({ patterns: ["ondemand/other-maya"] }, {
+    model: { provider: "openai" },
+  })).toMatchObject({ block: true });
+});
+
 // Exercise the provider's session and streaming hooks against a real owned fixture process.
 const wireHost = {
   createAssistantMessageEventStream() {

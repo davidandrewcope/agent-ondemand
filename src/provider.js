@@ -103,6 +103,11 @@ export async function bindProvider(pi, loadHelpers, presets) {
     try {
       const adapter = await loadAdapter(preset.engine);
       const metadata = { ...await adapter.describe(preset), maxTokens: preset.maxTokens };
+      if (metadata.unavailableReason !== undefined) {
+        if (typeof metadata.unavailableReason !== "string" || !metadata.unavailableReason.trim()) throw new Error("invalid adapter unavailability reason");
+        console.warn(`On-Demand Models: omitting ${PROVIDER}/${id}: ${metadata.unavailableReason}.`);
+        continue;
+      }
       if (!Number.isSafeInteger(metadata.contextWindow) || metadata.contextWindow < 1) {
         throw new Error("adapter must describe a positive context window");
       }
@@ -112,6 +117,10 @@ export async function bindProvider(pi, loadHelpers, presets) {
       throw new Error(`On-Demand Models preset ${id}: ${error.message}`, { cause: error });
     }
   }
+  registerSpawnGuard(pi, specs);
+  pi.on("session_before_compact", (_event, ctx) => isLocal(ctx.model) ? { cancel: true } : undefined);
+  pi.on("session_before_tree", (_event, ctx) => isLocal(ctx.model) ? { cancel: true } : undefined);
+  if (!specs.size) return;
 
   let run, finishing;
   function finish() {
@@ -141,9 +150,6 @@ export async function bindProvider(pi, loadHelpers, presets) {
   pi.on("agent_end", finish);
   pi.on("session_shutdown", finish);
   pi.on("session_switch", finish);
-  registerSpawnGuard(pi, specs);
-  pi.on("session_before_compact", (_event, ctx) => isLocal(ctx.model) ? { cancel: true } : undefined);
-  pi.on("session_before_tree", (_event, ctx) => isLocal(ctx.model) ? { cancel: true } : undefined);
 
   pi.registerProvider(PROVIDER, {
     api: "openai-completions",
@@ -160,6 +166,8 @@ export async function bindProvider(pi, loadHelpers, presets) {
       return output;
 
       async function dispatch(model, context, options) {
+        const spec = specs.get(model.id);
+        if (!spec) throw new Error(`On-Demand Models preset ${model.id} is not available.`);
         if (typeof options?.onPayload !== "function") throw new Error("On-Demand Models does not start for auxiliary model requests.");
         let owner, engine, requestSignal, inferenceStart;
         function endInference(outcome) {
@@ -182,7 +190,7 @@ export async function bindProvider(pi, loadHelpers, presets) {
               requestSignal = options.signal ? AbortSignal.any([options.signal, owner.controller.signal]) : owner.controller.signal;
               requestSignal.throwIfAborted();
               owner.engine ??= engines.acquire({
-                ...specs.get(model.id), cwd: owner.cwd, signal: requestSignal, trace: owner.trace,
+                ...spec, cwd: owner.cwd, signal: requestSignal, trace: owner.trace,
                 onReady({ model, url }) { owner.ui?.notify(url ? `${model} ready on GPU · ${url}` : `${model} ready on GPU`, "info"); },
               });
               engine = await owner.engine;

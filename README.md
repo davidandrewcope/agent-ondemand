@@ -58,9 +58,9 @@ presets:
     port: 8081
 ```
 
-`engine` defaults to `llama.cpp`. For `engine: tqllm`, see the [required tqserve patch and Qwen/Flash-Next presets](docs/tqllm.md). The loopback web UI uses port `8080` unless overridden and is available only while that engine runs. `startupTimeoutMs` and `requestTimeoutMs` default to 120 seconds each. `name` defaults to the preset key.
+`engine` defaults to `llama.cpp`. For `tqllm`, see the [dense Qwen preset and Flash-Next limitation](docs/tqllm.md). For `maya`, see the [Inkling-2-Mini preset](docs/maya.md). The public loopback port defaults to `8080` and is available only while the engine runs. Maya exposes read-only status there, not a chat UI. `startupTimeoutMs` and `requestTimeoutMs` default to 120 seconds each. `name` defaults to the preset key.
 
-`args` contains literal engine arguments in command-line order. A flat list and a list grouped as `[flag, value]` are equivalent. Quote numbers and booleans to keep them strings. A path containing spaces is one string. There is no shell: replace `${SPEC_ARGS[@]}` with the actual arguments. New tuning flags need no plugin update.
+`args` contains literal engine arguments in command-line order. A flat list and a list grouped as `[flag, value]` are equivalent. Quote numbers and booleans to keep them strings. A path containing spaces is one string. There is no shell: replace `${SPEC_ARGS[@]}` with the actual arguments. Adapters can restrict flags that affect model identity, GPU placement or process ownership.
 
 For llama.cpp, set context **once** with `--ctx-size` or `-c`; the plugin uses it for `/model` and checks it against the running server. The default is 8192. `maxTokens` is OMP's output limit (default 2048), not an engine flag. It must be smaller than the context. OMP still sends messages, tool definitions, and an output budget, but the engine controls sampling and chat-template defaults.
 
@@ -139,12 +139,12 @@ Treat a nonzero pipeline status as a failed review; do not retry with a hosted m
 
 `engine` can also name an absolute path to a trusted JavaScript module. An adapter runs with OMP's OS permissions. Version 3 receives the flattened `preset.args` and exposes:
 
-- `describe(preset)` returns `contextWindow` for the catalog without starting an engine. The provider adds `preset.maxTokens` to the metadata.
+- `describe(preset)` returns `contextWindow` for a runnable preset without starting an engine. The provider adds `preset.maxTokens` to its metadata. An adapter may instead return `{ unavailableReason: "…" }` to omit a known unsupported preset without hiding other models.
 - `prepare(preset, { workspace, cwd, metadata, signal })` returns the foreground process `args`, optional `env`, optional `publicUrl`, and a private `request(path, init)` bound only to that process. It may return a canonical `model`.
 - `probe({ request, preset, metadata, logs, signal })` proves the requested model and GPU inference. It returns `{ ready: true, model, modelId }`, `{ ready: false, retry: true }`, or `{ ready: false, reason }`.
 - `complete({ request, preset, metadata, body, signal, modelId })` sends a streaming chat request only to that process and returns a `Response` in OpenAI Chat Completions SSE format. An adapter can translate a different engine protocol, but must preserve tool calls and tool results.
 
-The bundled engines are `llama.cpp` and [tqLLM](docs/tqllm.md). They share the counted streaming chat request, not the launch or readiness protocol. **Qwen3.8-27B requires patched tqserve; Flash-Next launches are refused** because bounded cleanup was not verified. Stock tqserve's TCP listener and estimated token count are not sufficient. Strata and Project Maya still require their own adapters.
+The bundled engines are `llama.cpp`, [tqLLM](docs/tqllm.md) and [Project Maya](docs/maya.md). They share the counted streaming chat request, not the launch or readiness protocol. Maya supports the single-file Inkling-2-Mini `UD-Q4_K_XL` on one resident CUDA GPU. Qwen3.8-27B requires patched tqserve. Flash-Next launches are refused because the engine exceeded the owned-tree cleanup deadline. Strata is not supported.
 
 ## Local development
 
@@ -163,6 +163,6 @@ AGENT_ONDEMAND_SMOKE_MODEL=/absolute/path/to/qwen.gguf bun run test:omp
 
 The check uses a temporary OMP home and a loopback-only network, not your accounts or settings. It exercises the mixed-provider guard, a headless file review using a separate offline overlay, startup and inference errors, and a real offline worker followed by an Agent Hub follow-up and cancellation. For the review it checks the delivered finding, verified model, engine shutdown and port release. The ordinary `bun test` command needs neither OMP nor a GPU.
 
-The separate [tqLLM qualification check](docs/tqllm.md#local-qualification) exercises native OMP tool calls and the patched engine's exact tool-aware count, private socket, CUDA readiness and teardown.
+The [tqLLM](docs/tqllm.md#local-qualification) and [Maya](docs/maya.md#local-qualification) qualification checks exercise native OMP tool calls, exact tool-aware counts, private sockets, CUDA readiness and teardown.
 
 For a one-session trial **without installing**, run the [offline session command](#run-an-offline-omp-session) from the checkout and add `--extension .`. Omit that flag if you already linked the plugin.
