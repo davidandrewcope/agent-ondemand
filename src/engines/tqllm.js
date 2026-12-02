@@ -8,9 +8,16 @@ const managed = new Set(["--ondemand-socket", "--model", "--model-dir", "--name"
   "--api-key", "--api-key-file", "--peer", "--state-listen", "--state-peer", "--tp-rank", "--tp-world", "--tp-peer",
   "--tp-port", "--split", "--split-at", "--plugin", "--lora", "--lora-scaled", "--reasoning-answer-reserve"]);
 
+function unavailable(ext) {
+  if (ext === ".tqfn") return "tqLLM Flash-Next is not qualified for bounded process-tree cleanup";
+  if (process.platform !== "linux") return "tqLLM private CUDA serving requires Linux";
+}
+
 export function describe(preset) {
   const ext = extname(absolutePath(preset.model, "tqLLM model"));
-  if (ext !== ".gguf" && ext !== ".tqfn") throw new Error("tqLLM requires a Qwen GGUF or Flash-Next .tqfn manifest.");
+  const reason = unavailable(ext);
+  if (reason) return { unavailableReason: reason };
+  if (ext !== ".gguf") throw new Error("tqLLM requires a dense Qwen GGUF.");
   let context, tokenizer;
   for (let i = 0; i < preset.args.length; i++) {
     const arg = preset.args[i];
@@ -25,15 +32,12 @@ export function describe(preset) {
       tokenizer = absolutePath(preset.args[++i], "--tokenizer");
     } else if (arg === "--np" && preset.args[++i] !== "1") throw new Error("tqLLM requires --np 1.");
   }
-  if (ext === ".tqfn" && !tokenizer) throw new Error("Flash-Next requires --tokenizer and an absolute tokenizer path in args.");
   return { contextWindow: context ?? 8192, hasContextArg: context !== undefined, tokenizer };
 }
 
 export async function prepare(preset, { workspace, metadata }) {
-  if (process.platform !== "linux") throw new Error("tqLLM private CUDA serving requires Linux.");
-  // The manifest backend passed inference but exceeded the existing owned-tree
-  // reap deadline on deb3090. Listing a preset must not authorize that launch.
-  if (extname(preset.model) === ".tqfn") throw new Error("tqLLM Flash-Next is not qualified for bounded process-tree cleanup; refusing launch.");
+  const reason = unavailable(extname(preset.model));
+  if (reason) throw new Error(`${reason}; refusing launch.`);
   const model = await realpath(preset.model);
   if (extname(model) !== extname(preset.model) || !(await stat(model)).isFile()) throw new Error("tqLLM requires a regular model file of the configured type.");
   const socket = join(workspace, "engine.sock");

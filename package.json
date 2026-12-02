@@ -1,11 +1,20 @@
 {
   "name": "agent-ondemand",
+  "description": "Run qualified local inference engines on demand from Oh My Pi.",
   "version": "0.1.0",
   "private": true,
   "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/davidandrewcope/agent-ondemand.git"
+  },
+  "homepage": "https://github.com/davidandrewcope/agent-ondemand#readme",
+  "bugs": { "url": "https://github.com/davidandrewcope/agent-ondemand/issues" },
   "scripts": {
     "build": "bun build src/index.js --target=bun --external '@oh-my-pi/*' --outdir=dist",
     "test": "bun test",
+    "test:install": "bash test/install-smoke.sh",
     "test:omp": "unshare --user --map-root-user --net --pid --fork --kill-child --mount-proc sh -ec 'ip link set lo up; exec bun test/omp-smoke.js'",
     "test:tqllm": "unshare --user --map-root-user --net --pid --fork --kill-child --mount-proc sh -ec 'ip link set lo up; exec bun test/counted-smoke.js \"$@\"' sh",
     "test:maya": "unshare --user --map-root-user --net --pid --fork --kill-child --mount-proc sh -ec 'ip link set lo up; exec bun test/counted-smoke.js --maya \"$@\"' sh",

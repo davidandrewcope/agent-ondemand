@@ -11,7 +11,7 @@ const receipt = { protocol: 1, build: "0504e53", model_path: preset.model, token
   backend: "cuda", architecture: "qwen35", warmup_tokens: 1, device: "0000:01:00.0", slots: 1, context: 4096, max_tokens: 4096 };
 
 test("tqllm discovery needs no executable, model files or server; native argument grouping is literal", async () => {
-  const p = parseConfig(`presets:\n  flash: {engine: tqllm, executable: /not-installed/tqserve, model: /not-loaded/model.tqfn, args: [[--context, "32768"], [--tokenizer, '/weights with spaces/t.gguf'], [--np, "1"]]}`).get("flash");
+  const p = parseConfig(`presets:\n  dense: {engine: tqllm, executable: /not-installed/tqserve, model: /not-loaded/model.gguf, args: [[--context, "32768"], [--tokenizer, '/weights with spaces/t.gguf'], [--np, "1"]]}`).get("dense");
   const a = await loadAdapter(p.engine);
   expect(a.version).toBe(3);
   expect(a.describe(p)).toMatchObject({ contextWindow: 32768, tokenizer: "/weights with spaces/t.gguf" });
@@ -24,13 +24,10 @@ test.each([["--np", "2"], ["--context", "4096", "--context", "8192"], ["--contex
   ["--model-dir", "/other"], ["--name", "fake"], ["--tokenizer", "relative.gguf"], ["--plugin", "/lib.so"]])(
   "rejects incompatible literal args: %s", (...args) => expect(() => adapter.describe({ ...preset, args })).toThrow());
 
-test("a Flash-Next manifest does not implicitly select a tokenizer", () => {
-  expect(() => adapter.describe({ ...preset, model: "/models/flash.tqfn" })).toThrow("--tokenizer");
-});
-
-test("Flash-Next remains discoverable but cannot execute, even with a patched server", async () => {
-  const p = { ...preset, model: "/not-loaded/flash.tqfn", args: ["--tokenizer", "/not-loaded/tokenizer.gguf"] };
+test("an unqualified manifest declares its refusal without needing a tokenizer and cannot launch", async () => {
+  const p = { ...preset, model: "/not-loaded/flash.tqfn", args: [] };
   const m = adapter.describe(p);
+  expect(m.unavailableReason).toContain("not qualified for bounded process-tree cleanup");
   await expect(adapter.prepare(p, { workspace: "/unused", metadata: m })).rejects.toThrow("not qualified for bounded process-tree cleanup");
 });
 

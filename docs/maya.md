@@ -6,7 +6,7 @@ Use `engine: maya` for the single-file `Inkling-2-Mini-UD-Q4_K_XL.gguf` on one N
 
 Use a trusted checkout of the [Maya Inkling fork at `e819852`](https://github.com/alesha-pro/maya-inkling-mini/tree/e819852f822479af783638a467bfdfe2ed6882ec). The bridge checks the full Git commit, `VERSION` (`1.1.70`), and that tracked files are unchanged before it imports the frontend. Use the checkout's `.venv/bin/python`, `build/maya-ik2`, and tracked `tools/ik2/chat_template.jinja`. You do not need the stock HTTP server running, an extracted vocabulary, an image encoder, or an upstream patch.
 
-If setting up another machine, follow the pinned [Mini build guide](https://github.com/alesha-pro/maya-inkling-mini/blob/e819852f822479af783638a467bfdfe2ed6882ec/docs/INKLING2-MINI.md#quick-start). Use a separate checkout; do not replace a working installation. You need Git, Python 3.10+ with the Maya frontend dependencies in `.venv`, CMake 3.24+, Ninja, a CUDA toolkit with `nvcc`, compatible drivers, and the [Linux lease prerequisites](omp-compatibility.md#what-must-be-verified-by-behavior). For an RTX 3090, the source selection and native build are:
+To build on another machine, follow the pinned [Mini build guide](https://github.com/alesha-pro/maya-inkling-mini/blob/e819852f822479af783638a467bfdfe2ed6882ec/docs/INKLING2-MINI.md#quick-start). Use a separate checkout; do not replace a working installation. You need Git, Python 3.10+ with the Maya frontend dependencies in `.venv`, CMake 3.24+, Ninja, a CUDA toolkit with `nvcc`, compatible drivers, and the [Linux lease prerequisites](omp-compatibility.md#linux-lifecycle-prerequisites). For an RTX 3090:
 
 ```sh
 git clone https://github.com/alesha-pro/maya-inkling-mini "$HOME/projects/maya-ondemand" &&

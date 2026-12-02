@@ -43,9 +43,8 @@ The default device is CUDA ordinal 0 in PCI bus order. An explicit `CUDA_VISIBLE
 ## Requirements and identity
 
 - **Installation:** [Strata Terminal v0.2.18, revision `6e38f58`](https://github.com/Niko1221/Strata/tree/6e38f588a646c0ee6948a74afbe670eb75896106). The local `BUILD.json` and native engine identify an `sm_86` build of engine **0.1.64**, not an engine named 0.2.18. The installed executable's SHA-256 was `ce8b7e2dde79f27ab5cca73db849da63fc601016eebe49afeb6ef8aec73b2504`. Tests used `deb3090`, Linux, NVIDIA driver 610.57.04 and one 24 GiB RTX 3090.
-- **Launcher:** The installed service was inactive. Its configured `terminal/run-active.sh` selected `run-swift-iq3_s.sh`, equivalent to `~/run_models/qwen38FN-swift_strata.sh`. The launcher starts the Python frontend in `terminal/.venv` with `--engine strata --config strata-swift-iq3_s.json --port 8080`. The JSON specifies `0.0.0.0`, an output-budget fitting policy, and a persistent log path. No service, script, model, or installed config was changed. Tests used isolated network, PID and mount namespaces, read-only installation and weights, a temporary home/log/spill directory, loopback, offline mode and strict output limits. Leftover-process cleanup was disabled in the diagnostic frontend.
 - **Model identity:** UkisAI Swift 1.5 IQ3_S needs both GGUF shards (44,900,816,736 and 38,842,920,384 bytes), the converted dense pack and expert layout, the PLE table, the ranking profile, and the pack's tokenizer/template. The MTP directory has separate weights and a draft vocabulary. The stock serving name `swift-1.5-iq3_s` is not proof of any of those inputs. Use trusted, immutable files; the adapter does not download models or rebuild an unrecognized native executable.
-- **Effective settings:** The native process and frontend metrics both reported a 131,072-token context, int8 KV, and 32,768 resident KV positions. The config specifies automatic cache/prefill, `--spec 4` with MTP, adaptive expert swaps, and `--pcie-frac 0.36`. In this run the native metrics reported `mtp_max=4` and `spec=12`. The config alone is not a report of effective placement or limits.
+- **Configuration:** The native context is 131,072 tokens with int8 KV and 32,768 resident KV positions. The preset keeps automatic expert-cache and prefill sizing, MTP and `--pcie-frac 0.36`. The bridge checks effective context and placement rather than relying on flags alone.
 
 At startup the bridge checks the Git tag/commit and clean tracked files, hashes the executable, and pins the reviewed inputs by open descriptor. Its private input tree preserves the names the native loader uses for both shards. It checks the native executable inode, the first shard's actual mapped inode, completed loading of the qualified cross-shard arena, MTP and profile, and the GPU device opened by that child. Only a completed native warmup with **both** CUDA cache hits and CPU misses opens the private inference listener.
 
@@ -83,7 +82,7 @@ Only built-in Strata gets **10 seconds total** to reap its owned process tree. T
 
 ## Local qualification
 
-Use a supported OMP executable on `PATH`, the exact local Swift configuration above, `nvidia-smi`, `ip`, `ss`, and Linux user, network and PID namespaces. The feature also requires the [Linux ownership prerequisites](omp-compatibility.md#what-must-be-verified-by-behavior) and readable NVIDIA PCI/device information in `/proc`. For meaningful measurements use an otherwise idle RTX 3090 with enough available RAM for the expert arena.
+Use a supported OMP executable on `PATH`, the Swift preset above, `nvidia-smi`, `ip`, `ss`, and Linux user, network and PID namespaces. The feature needs the [Linux lease prerequisites](omp-compatibility.md#linux-lifecycle-prerequisites) and readable NVIDIA PCI/device information in `/proc`. Use an otherwise idle RTX 3090 with enough available RAM for the expert arena.
 
 ```sh
 AGENT_ONDEMAND_STRATA_CONFIG=/absolute/path/to/test-presets.yml \
