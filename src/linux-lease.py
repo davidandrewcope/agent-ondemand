@@ -15,13 +15,14 @@ NOT_STARTED, STOPPED, KILLED, EXITED = range(20, 24)
 CHILDREN = '/proc/thread-self/children'
 
 
-def reap_tree(engine, ended):
+def reap_tree(engine, ended, timeout):
     # The engine is a session leader and has not been reaped: its PGID cannot have been reused.
     try:
         os.killpg(engine.pid, signal.SIGTERM)
     except ProcessLookupError:
         pass
-    grace = time.monotonic() + 0.8
+    started = time.monotonic()
+    grace, deadline = started + 0.8, started + timeout
     forced = False
     escalated = set()
     while True:
@@ -30,7 +31,7 @@ def reap_tree(engine, ended):
         except ChildProcessError:  # The subreaper has no children, including adopted descendants.
             return KILLED if forced else EXITED if ended else STOPPED
         now = time.monotonic()
-        if now >= grace + 2:
+        if now >= deadline:
             raise TimeoutError('owned engine tree did not exit after SIGKILL')
         if pid:
             if pid in escalated:
@@ -51,7 +52,7 @@ def reap_tree(engine, ended):
         time.sleep(.01)
 
 
-def serve(workspace):
+def serve(workspace, timeout):
     # stdout is a one-shot handshake. Engine output uses stderr; its stdin is
     # /dev/null. No descendant can inherit the host's write end of the lease.
     os.write(1, os.fsencode(workspace))
@@ -77,7 +78,7 @@ def serve(workspace):
         finally:
             os.close(fd)
     finally:
-        outcome = reap_tree(engine, ended)
+        outcome = reap_tree(engine, ended, timeout)
     if ended:
         # Do not let EPIPE on a dead OMP's log pipe interrupt tree cleanup.
         print(f'Local engine exited ({engine.returncode}).', file=sys.stderr)
@@ -93,7 +94,7 @@ def main():
         pass
     workspace = tempfile.mkdtemp(prefix='agent-ondemand-', dir=sys.argv[1])
     try:
-        return serve(workspace)
+        return serve(workspace, int(sys.argv[2]) / 1000)
     finally:
         shutil.rmtree(workspace)
 

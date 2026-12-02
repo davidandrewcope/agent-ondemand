@@ -136,14 +136,17 @@ test("the catalog uses the native context and the preset output limit", async ()
 test("omits unavailable presets without hiding a qualified sibling or authorizing stale selectors", async () => {
   const config = parseConfig(`presets:
   dense: {executable: /never-started/llama-server, model: /not-loaded/dense.gguf}
+  swift: {engine: strata, executable: /never-started/strata, model: /not-loaded/swift.gguf}
   other-maya: {engine: maya, executable: /never-started/.venv/bin/python, model: /not-loaded/other.gguf}`);
   const { provider, handlers } = await bind(config);
   expect(provider.models.map(m => m.id)).toEqual(["dense"]);
-  const model = { id: "other-maya", provider: "ondemand" };
-  await expect(provider.stream(model, {}, {}).result()).rejects.toThrow("preset other-maya is not available");
-  expect(handlers.get("before_subagent_spawn")({ patterns: ["ondemand/other-maya"] }, {
-    model: { provider: "ondemand", id: "dense" },
-  })).toMatchObject({ block: true });
+  for (const id of ["other-maya", "swift"]) {
+    const model = { id, provider: "ondemand" };
+    await expect(provider.stream(model, {}, {}).result()).rejects.toThrow(`preset ${id} is not available`);
+    expect(handlers.get("before_subagent_spawn")({ patterns: [`ondemand/${id}`] }, {
+      model: { provider: "ondemand", id: "dense" },
+    })).toMatchObject({ block: true });
+  }
 });
 
 test("a config with only an unavailable preset still refuses local delegation", async () => {

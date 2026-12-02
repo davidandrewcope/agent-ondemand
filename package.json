@@ -9,6 +9,7 @@
     "test:omp": "unshare --user --map-root-user --net --pid --fork --kill-child --mount-proc sh -ec 'ip link set lo up; exec bun test/omp-smoke.js'",
     "test:tqllm": "unshare --user --map-root-user --net --pid --fork --kill-child --mount-proc sh -ec 'ip link set lo up; exec bun test/counted-smoke.js \"$@\"' sh",
     "test:maya": "unshare --user --map-root-user --net --pid --fork --kill-child --mount-proc sh -ec 'ip link set lo up; exec bun test/counted-smoke.js --maya \"$@\"' sh",
+    "test:strata": "unshare --user --map-root-user --net --pid --fork --kill-child --mount-proc sh -ec 'ip link set lo up; exec bun test/counted-smoke.js --strata \"$@\"' sh",
     "test:lifecycle": "unshare --user --map-root-user --net --pid --fork --kill-child --mount-proc sh -ec 'ip link set lo up; exec python3 test/lifecycle-smoke.py'"
   },
   "omp": { "extensions": ["./src/index.js"] }

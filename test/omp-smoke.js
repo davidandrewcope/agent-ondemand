@@ -79,6 +79,7 @@ try {
     qwen: { executable: llama, model, port: qwenPort, maxTokens: 512, startupTimeoutMs: 35000, requestTimeoutMs: 30000,
       args: ["-c", "32768", "--jinja", "--no-mmproj", "--flash-attn", "on", "--cache-type-k", "q8_0", "--cache-type-v", "q8_0",
         "--chat-template-kwargs", '{"enable_thinking":false}'] },
+    swift: { engine: "strata", executable: "/must-not-run/strata", model: "/not-loaded/swift.gguf", port: qwenPort },
     "bad-launch": { executable: llama, model, port: qwenPort, args: ["--invalid-ondemand-smoke-flag"] },
     "bad-inference": { engine: join(import.meta.dir, "fixtures/adapter.js"), executable: process.execPath, model: "reject",
       port: qwenPort, args: [join(root, "rejected.stopped"), "fail"] },
@@ -88,7 +89,10 @@ try {
     { env, cwd: work, stdin: "ignore", stdout: "pipe", stderr: "pipe", timeout: 15000 });
   const [catalog, diagnostics, status] = await Promise.all([listing.stdout.text(), listing.stderr.text(), listing.exited]);
   assert.equal(status, 0, diagnostics);
-  const registered = JSON.parse(catalog).models.find(m => m.selector === "ondemand/qwen");
+  const models = JSON.parse(catalog).models;
+  assert.ok(!models.some(m => m.selector === "ondemand/swift"));
+  assert.ok(diagnostics.includes("omitting ondemand/swift"), diagnostics);
+  const registered = models.find(m => m.selector === "ondemand/qwen");
   assert.equal(registered?.contextWindow, 32768, diagnostics); assert.equal(registered.maxTokens, 512);
   assert.ok(!diagnostics.includes('"event":"starting"') && await free(qwenPort));
   console.log("Catalog: local preset registered with the configured limits; no engine started.");

@@ -26,6 +26,8 @@ In the two inspected releases, `on` is typed with event-name overloads, but its 
 
 **Linux prerequisites are separate from the OMP version.** The launcher needs `python3` (3.9+ with `ctypes`), working `pidfd_open`, permission for `PR_SET_CHILD_SUBREAPER`, readable `/proc/thread-self/children`, writable private temporary storage, and loopback/Unix sockets. A blocked primitive fails the launch; there is no downgrade to an unowned process. The llama.cpp adapter verifies the GGUF, context, slot count and full layer offload. The [tqLLM adapter](tqllm.md) requires a qualified private-serving build. The [Maya adapter](maya.md) uses a pinned frontend and a fully resident native Inkling engine. Both check a CUDA decode before accepting prompts. See [engine lifecycle and diagnostics](../README.md#run-an-offline-omp-session).
 
+Strata explicitly permits CPU expert computation alongside verified CUDA work. Only its registered exit callback requests a longer host wait: 12 seconds for the result of a 10-second native reaping budget. The extra time is for reporting, not for accepting a late native exit. Both pinned OMP versions expose [`deadlineMs` on exit cleanup](https://github.com/can1357/oh-my-pi/blob/4d358eb90b1805528527240c7819dfe32edd3263/packages/utils/src/postmortem.ts#L899-L950). See [Strata requirements and qualification](strata.md).
+
 ## Qualifying another release
 
 1. Select a **published stable tag** from [upstream releases](https://github.com/can1357/oh-my-pi/releases). Record the tag, source commit, platform and executable digest. Compare the tagged implementations above, especially task labels, fallback, hook ordering, streaming, Agent Hub revival and exit handling. A patch release can change these behaviors without changing any method names.

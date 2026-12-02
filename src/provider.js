@@ -1,6 +1,6 @@
 import { absolutePath, loadAdapter, loadConfig } from "./config.js";
 import { loadCompatibleHost } from "./compatibility.js";
-import { EngineQueue } from "./launcher.js";
+import { EngineQueue, exitCleanupOptions } from "./launcher.js";
 
 const PROVIDER = "ondemand";
 const BASE = "http://127.0.0.1:1/v1";
@@ -138,10 +138,11 @@ export async function bindProvider(pi, loadHelpers, presets) {
     // session that owns the request hook, not to OMP's provider cache identity.
     if (!run) {
       const model = ctx.model.id;
-      const trace = lifecycleTrace(model, specs.get(model)?.preset.port);
+      const preset = specs.get(model)?.preset;
+      const trace = lifecycleTrace(model, preset?.port);
       const owned = { presetId: model, cwd: ctx.cwd, ui: ctx.hasUI ? ctx.ui : undefined,
         checkPolicy: () => missingPolicy(pi), controller: new AbortController(), trace };
-      owned.unregisterExit = host.registerCleanup("agent-ondemand", () => closeRun(owned), { exitOnly: true });
+      owned.unregisterExit = host.registerCleanup("agent-ondemand", () => closeRun(owned), exitCleanupOptions(preset?.engine));
       if (typeof owned.unregisterExit !== "function") throw new Error("OMP did not return a cleanup registration handle.");
       run = owned;
     }
@@ -156,7 +157,7 @@ export async function bindProvider(pi, loadHelpers, presets) {
     baseUrl: BASE,
     apiKey: "agent-ondemand-local",
     models: [...specs].map(([id, { preset, metadata }]) => ({
-      id, name: `On-Demand Models · ${preset.name}`, input: ["text"], reasoning: false,
+      id, name: `On-Demand Models · ${preset.name}${metadata.placement === "hybrid" ? " (CUDA + CPU experts)" : ""}`, input: ["text"], reasoning: false,
       contextWindow: metadata.contextWindow, maxTokens: metadata.maxTokens, cost: costs,
       compat: { supportsStore: false, supportsDeveloperRole: false, supportsStrictMode: false, maxTokensField: "max_tokens" },
     })),
@@ -191,7 +192,10 @@ export async function bindProvider(pi, loadHelpers, presets) {
               requestSignal.throwIfAborted();
               owner.engine ??= engines.acquire({
                 ...spec, cwd: owner.cwd, signal: requestSignal, trace: owner.trace,
-                onReady({ model, url }) { owner.ui?.notify(url ? `${model} ready on GPU · ${url}` : `${model} ready on GPU`, "info"); },
+                onReady({ model, url }) {
+                  const device = spec.metadata.placement === "hybrid" ? "CUDA + CPU experts" : "GPU";
+                  owner.ui?.notify(`${model} ready on ${device}${url ? ` · ${url}` : ""}`, "info");
+                },
               });
               engine = await owner.engine;
               delete authorized[requestOwner];

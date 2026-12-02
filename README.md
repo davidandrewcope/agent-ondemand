@@ -1,6 +1,6 @@
 # agent-ondemand
 
-An OMP extension that starts local inference engines on demand. Each preset appears in `/model` under the `ondemand` provider, with an **On-Demand Models** label. The selector is `ondemand/<preset>`. Listing or inspecting the presets never starts an engine. OMP owns the agent and its tools; the extension owns inference and the engine process.
+An OMP extension that starts local inference engines on demand. Qualified presets appear in `/model` under the `ondemand` provider, with an **On-Demand Models** label. The selector is `ondemand/<preset>`. Listing or inspecting presets never starts an engine. OMP owns the agent and its tools; the extension owns inference and the engine process.
 
 **Ports control concurrency.** In the example below, OMP can run `qwen` on port `8080` and `small-coder` on `8081` at the same time if both models fit. Give them the same port instead, and OMP can still request both agents, but only one engine runs at a time. The second waits until the first stops. This first-in, first-out queue is intentional and applies within one OMP process. Cancelling a queued run leaves the active engine alone. A port occupied by an unrelated listener or another OMP process is refused, not shared.
 
@@ -58,7 +58,7 @@ presets:
     port: 8081
 ```
 
-`engine` defaults to `llama.cpp`. For `tqllm`, see the [dense Qwen preset and Flash-Next limitation](docs/tqllm.md). For `maya`, see the [Inkling-2-Mini preset](docs/maya.md). The public loopback port defaults to `8080` and is available only while the engine runs. Maya exposes read-only status there, not a chat UI. `startupTimeoutMs` and `requestTimeoutMs` default to 120 seconds each. `name` defaults to the preset key.
+`engine` defaults to `llama.cpp`. Other presets: [tqLLM dense Qwen](docs/tqllm.md), [Project Maya Inkling-2-Mini](docs/maya.md), and [Strata Swift hybrid](docs/strata.md). The public loopback port defaults to `8080` and is available only while the engine runs. Maya and Strata expose read-only status there, not a chat UI. `startupTimeoutMs` and `requestTimeoutMs` default to 120 seconds each. `name` defaults to the preset key.
 
 `args` contains literal engine arguments in command-line order. A flat list and a list grouped as `[flag, value]` are equivalent. Quote numbers and booleans to keep them strings. A path containing spaces is one string. There is no shell: replace `${SPEC_ARGS[@]}` with the actual arguments. Adapters can restrict flags that affect model identity, GPU placement or process ownership.
 
@@ -100,7 +100,7 @@ The extension stops its owned server at the end of the active turn or on cancell
 
 For lifecycle diagnostics, set `AGENT_ONDEMAND_DIAGNOSTICS=1` before starting OMP. The plugin writes JSON records to stderr with a per-turn ID, provider, preset and port. `starting` reports queue wait; `ready` reports the verified model and startup time. `inference-end` times the local request through stream completion, not just response headers. `shutdown` distinguishes normal stop, forced kill, an already exited engine, failure and no process started. These records do not include prompts, generated text, credentials or raw engine logs. Diagnostics are off by default.
 
-On Linux a short-lived launcher owns **one** engine tree and workspace. It waits for either the engine to exit or OMP's private pipe to close. The kernel closes that pipe even on `SIGKILL`. The launcher sends `SIGTERM` to the engine's private process group and allows 0.8 seconds for exit. It then escalates only against its own unreaped children, including orphaned descendants adopted by the Linux subreaper. It waits up to two more seconds for them to exit. It does not look for processes by executable, port or stale PID file. It removes its workspace before confirming shutdown.
+On Linux a short-lived launcher owns **one** engine tree and workspace. It waits for either the engine to exit or OMP's private pipe to close. The kernel closes that pipe even on `SIGKILL`. The launcher sends `SIGTERM` and escalates after 0.8 seconds, targeting only its owned process group and unreaped children, including adopted descendants. The total reaping deadline is 2.8 seconds, except for built-in **Strata: 10 seconds total**. This does not delay the signals or a fast exit. It can keep cancellation, shutdown, or the next same-port request waiting longer. A deadline is never a successful cleanup receipt. The launcher does not look for processes by executable, port or stale PID file.
 
 An `owned-tree` shutdown receipt means OMP received that confirmation; `failed` means it could not verify cleanup. That OMP process will not reuse a port with unverified cleanup. A dead OMP cannot emit a final record: **no record is not proof of success or failure**. These guarantees do not cover a separately killed launcher, an unkillable kernel task, an inaccessible filesystem, or work delegated to an already running external service. Other operating systems retain the direct-child launcher; they do not have the Linux parent-death or adopted-descendant guarantee.
 
@@ -131,7 +131,7 @@ review_log=$(mktemp)
 )
 ```
 
-Treat a nonzero pipeline status as a failed review; do not retry with a hosted model. Inspect `$review_log` locally for `ready` (exact GGUF and full GPU layer offload), `inference-end` and the `shutdown` outcome, then delete it. The Linux launcher does not depend on the caller deleting `TMPDIR` for cleanup. Separate CLI processes do not share a port queue; run calls using the same port sequentially.
+Treat a nonzero pipeline status as a failed review; do not retry with a hosted model. Inspect `$review_log` locally for `ready` (verified model and engine-specific placement), `inference-end` and the `shutdown` outcome, then delete it. The Linux launcher does not depend on the caller deleting `TMPDIR` for cleanup. Separate CLI processes do not share a port queue; run calls using the same port sequentially.
 
 **Local inference is not strict local-only processing.** Anything returned to the hosted agent can enter its next provider request. If the report must stay private, redirect the final stdout to an access-controlled local file instead; do not send it or the logs back. `--tools read` and a clean working directory reduce exposure but are not a filesystem sandbox. The [integration check](#local-development) uses a temporary home without provider credentials and a loopback-only network.
 
@@ -144,7 +144,9 @@ Treat a nonzero pipeline status as a failed review; do not retry with a hosted m
 - `probe({ request, preset, metadata, logs, signal })` proves the requested model and GPU inference. It returns `{ ready: true, model, modelId }`, `{ ready: false, retry: true }`, or `{ ready: false, reason }`.
 - `complete({ request, preset, metadata, body, signal, modelId })` sends a streaming chat request only to that process and returns a `Response` in OpenAI Chat Completions SSE format. An adapter can translate a different engine protocol, but must preserve tool calls and tool results.
 
-The bundled engines are `llama.cpp`, [tqLLM](docs/tqllm.md) and [Project Maya](docs/maya.md). They share the counted streaming chat request, not the launch or readiness protocol. Maya supports the single-file Inkling-2-Mini `UD-Q4_K_XL` on one resident CUDA GPU. Qwen3.8-27B requires patched tqserve. Flash-Next launches are refused because the engine exceeded the owned-tree cleanup deadline. Strata is not supported.
+The bundled engines share the counted streaming chat request, not the launch or readiness protocol. Maya requires a fully resident Inkling-2-Mini on CUDA. **Strata is hybrid:** the GPU runs the forward pass and cached experts, while the CPU computes some routed expert misses by design. A CPU-only launch is not accepted. The [Strata guide](docs/strata.md) identifies the exact Swift bundle and explains the longer shutdown budget.
+
+Dense Qwen3.8-27B requires patched tqserve. See the [tqLLM guide](docs/tqllm.md#flash-next-qualification-limit) for Flash-Next restrictions. Strata's deadline does not apply to tqLLM.
 
 ## Local development
 
@@ -163,6 +165,6 @@ AGENT_ONDEMAND_SMOKE_MODEL=/absolute/path/to/qwen.gguf bun run test:omp
 
 The check uses a temporary OMP home and a loopback-only network, not your accounts or settings. It exercises the mixed-provider guard, a headless file review using a separate offline overlay, startup and inference errors, and a real offline worker followed by an Agent Hub follow-up and cancellation. For the review it checks the delivered finding, verified model, engine shutdown and port release. The ordinary `bun test` command needs neither OMP nor a GPU.
 
-The [tqLLM](docs/tqllm.md#local-qualification) and [Maya](docs/maya.md#local-qualification) qualification checks exercise native OMP tool calls, exact tool-aware counts, private sockets, CUDA readiness and teardown.
+The [tqLLM](docs/tqllm.md#local-qualification), [Maya](docs/maya.md#local-qualification) and [Strata](docs/strata.md#local-qualification) qualification checks exercise native OMP tool calls, exact tool-aware counts, private sockets, CUDA readiness and teardown.
 
 For a one-session trial **without installing**, run the [offline session command](#run-an-offline-omp-session) from the checkout and add `--extension .`. Omit that flag if you already linked the plugin.

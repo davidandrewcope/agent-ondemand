@@ -6,6 +6,7 @@ const builtins = new Map([
   ["llama.cpp", () => import("./engines/llama-cpp.js")],
   ["tqllm", () => import("./engines/tqllm.js")],
   ["maya", () => import("./engines/maya.js")],
+  ["strata", () => import("./engines/strata.js")],
 ]);
 
 export function mapping(value, label, keys) {

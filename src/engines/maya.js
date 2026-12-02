@@ -1,8 +1,10 @@
 import { realpath, stat } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join } from "node:path";
+import http from "./private-http.py" with { type: "text" };
 import serve from "./maya-serve.py" with { type: "text" };
 export { complete } from "./counted-chat.js";
 
+const bridge = [http, serve].join("\n");
 export const version = 3;
 const mini = "Inkling-2-Mini-UD-Q4_K_XL.gguf";
 const source = "e819852f822479af783638a467bfdfe2ed6882ec";
@@ -43,7 +45,7 @@ export async function prepare(preset, { workspace }) {
   if (basename(model) !== mini || !(await stat(model)).isFile()) throw new Error(`Project Maya requires the regular ${mini} file.`);
   return {
     model, publicUrl: `http://127.0.0.1:${preset.port}/`,
-    args: ["-I", "-B", "-c", serve, m.root, model, socket, String(preset.port), ...preset.args,
+    args: ["-I", "-B", "-c", bridge, m.root, model, socket, String(preset.port), ...preset.args,
       ...(m.hasContextArg ? [] : ["--max-context", String(m.contextWindow)])],
     request: (path, init) => fetch(`http://localhost${path}`, { ...init, unix: socket, redirect: "error" }),
   };

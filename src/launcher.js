@@ -63,13 +63,27 @@ async function drain(stream, logs, signal) {
   if (tail) logs.push(tail);
 }
 
+const strataReapMs = 10_000;
+// The host must allow time for the lease to report its result after reaping.
+export function exitCleanupOptions(engine) {
+  return engine === "strata"
+    ? { exitOnly: true, deadlineMs: strataReapMs + 2000, waitMessage: "Waiting for the owned Strata processes to exit" }
+    : { exitOnly: true };
+}
+
 // Linux: the lease holds only a private pipe, a workspace and its own child
 // tree. The OS closes the write end even if OMP never runs another callback.
-function linuxLease(logs) {
+function linuxLease(logs, engine) {
   const python = Bun.which("python3");
   if (!python) throw new Error("Linux engine ownership requires Python 3.9+ with pidfd support.");
-  const child = Bun.spawn([python, "-I", "-S", "-c", linuxLeaseProgram, tmpdir()], {
-    env: cleanEnv(process.env), detached: true, stdin: "pipe", stdout: "pipe", stderr: "pipe",
+  const reapMs = engine === "strata" ? strataReapMs : 2800;
+  // A preload would already be active before the pinned Strata bridge could strip it.
+  const env = engine === "strata"
+    ? Object.fromEntries(["PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "CUDA_VISIBLE_DEVICES", "CUDA_DEVICE_ORDER"]
+      .filter(key => process.env[key] !== undefined).map(key => [key, process.env[key]]))
+    : cleanEnv(process.env);
+  const child = Bun.spawn([python, "-I", "-S", "-c", linuxLeaseProgram, tmpdir(), String(reapMs)], {
+    env, detached: true, stdin: "pipe", stdout: "pipe", stderr: "pipe",
   });
   const logging = new AbortController();
   const drained = drain(child.stderr, logs, logging.signal);
@@ -83,7 +97,7 @@ function linuxLease(logs) {
     },
     async stop() {
       child.stdin.end();
-      const code = await Promise.race([child.exited, sleep(4000, "timeout", { ref: false })]);
+      const code = await Promise.race([child.exited, sleep(reapMs + 1200, "timeout", { ref: false })]);
       const outcome = ["not-started", "stopped", "force-killed", "already-exited"][code - 20];
       // An unconfirmed owner exit may leave a writer on the log pipe.
       if (!outcome) {
@@ -129,7 +143,7 @@ async function openEngine({ adapter, preset, metadata, signal, cwd, onReady, tra
 
   try {
     if (process.platform === "linux") {
-      lease = linuxLease(logs);
+      lease = linuxLease(logs, preset.engine);
       workspace = await lease.workspace;
       if (!workspace) throw new Error("Linux engine owner did not create a workspace.");
     } else {
