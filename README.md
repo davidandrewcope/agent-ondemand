@@ -1,6 +1,66 @@
-# agent-ondemand
+![Agent On-Demand banner showing OhMyPi launching a local inference engine, verifying the model and GPU, and releasing resources when the work ends](docs/assets/banner.png)
 
-An OMP extension that starts local inference engines on demand. Qualified presets appear in `/model` under the `ondemand` provider, with an **On-Demand Models** label. The selector is `ondemand/<preset>`. Listing or inspecting presets never starts an engine. OMP owns the agent and its tools; the extension owns inference and the engine process.
+# Agent On-Demand
+
+If your GPU can hold only one model at a time, you can still use one model to write code and another to review it. Agent On-Demand is an open-source extension for [OhMyPi](https://github.com/can1357/oh-my-pi) (OMP) that lets you pick a local model for each turn. It starts and stops the corresponding inference engine for you.
+
+## How it works
+
+1. Configure your models as named [presets](#presets). Qualified presets appear under **On-Demand Models** in `/model`. Browsing the catalog never starts an engine.
+2. In an [offline OMP session](#run-an-offline-omp-session), select `ondemand/<preset>` and send a prompt. Inference waits for the engine to start and pass checks for model identity, context capacity, and GPU execution.
+3. OMP runs the agent and its tools. The extension stops the engine when the turn ends or is cancelled, freeing its GPU and host memory for the next model or another workload.
+
+Failed checks stop the run without a CPU-only or hosted fallback.
+
+**Same port.** If the presets all use port `8080` in one OMP process, their turns wait in arrival order. The next engine starts after the previous one stops, so the models can take turns on one GPU. Separate OMP processes have separate queues.
+
+**Separate ports.** Engines on `8080` and `8081` can run at the same time if they and any other workloads fit in the available GPU and host memory. You decide which workloads overlap. See [ownership and contention](docs/security.md#ownership-and-contention) for port and cleanup behavior.
+
+```mermaid
+---
+config:
+  theme: base
+  themeVariables:
+    darkMode: true
+    primaryColor: '#14232e'
+    primaryTextColor: '#edf5fa'
+    primaryBorderColor: '#7daed5'
+    lineColor: '#77ed9f'
+    clusterBkg: '#0b151e'
+    clusterBorder: '#54748f'
+    titleColor: '#edf5fa'
+---
+flowchart TB
+    accTitle: How port numbers affect engine concurrency
+    accDescr: Within one OMP process, the review model waits for the coding engine to stop when both use port 8080. The engines can run together on ports 8080 and 8081 if both fit.
+
+    subgraph sequential["Shared port · one GPU"]
+        direction LR
+        codeTurn("Coding turn<br/>port 8080") --> freed("Engine stops<br/>GPU memory freed") --> reviewTurn("Review turn<br/>port 8080")
+    end
+
+    subgraph concurrent["Separate ports · can overlap if both fit"]
+        direction LR
+        codeEngine("Coding engine<br/>port 8080") ~~~ reviewEngine("Review engine<br/>port 8081")
+    end
+
+    sequential ~~~ concurrent
+    classDef active fill:#112d24,stroke:#77ed9f,color:#edf5fa,stroke-width:2px
+    class codeTurn,reviewTurn,codeEngine,reviewEngine active
+```
+
+## Supported inference engines
+
+| Engine | Qualified example |
+|---|---|
+| llama.cpp | Qwen3.8-27B with full GPU offload |
+| tqLLM | Dense Qwen3.8-27B on the patched CUDA build |
+| Project Maya | Inkling-2-Mini on one CUDA GPU |
+| Strata Terminal | Swift IQ3_S with hybrid CPU/GPU inference |
+
+See the [compatibility matrix](docs/omp-compatibility.md#engine-matrix) for qualified builds, models, and hardware requirements.
+
+Local agents and subagents can run together in an offline OMP session. A hosted agent with shell access to the GPU machine can instead launch a [separate offline headless OMP session](#headless-review-from-a-hosted-session) for a bounded task. Native delegation from a hosted parent to a local worker is blocked.
 
 ## OMP compatibility
 
@@ -8,15 +68,17 @@ An OMP extension that starts local inference engines on demand. Qualified preset
 
 ## Install from GitHub
 
-Use a separate named profile if you want its OMP settings and plugins isolated from your usual sessions. OMP needs Git for GitHub installs. It uses its bundled Bun; neither npm publication nor a separate Bun install is needed.
+Install the `v0.1.0` release tag with a supported OMP version. The example uses a named profile to isolate its settings and plugins from your usual sessions. OMP needs Git for GitHub installs and uses its bundled Bun.
 
 ```sh
 export OMP_PROFILE=local-inference
-omp plugin install 'github:davidandrewcope/agent-ondemand#main'
+omp plugin install 'github:davidandrewcope/agent-ondemand#v0.1.0'
 omp plugin list
 ```
 
-`main` follows development. To pin an install, replace `main` with the published tag or full commit SHA you intend to use, and keep the spec quoted. See the [release procedure](docs/release.md) for the first tag. An install-time `Settings not initialized` notice can come from OMP's plugin validator. Check that installation succeeds and then use the model catalog in a fresh OMP process.
+For the development branch, use `omp plugin install 'github:davidandrewcope/agent-ondemand#main'`. You can also pin a full commit SHA in the quoted install spec. See the [release procedure](docs/release.md) for tag details.
+
+An install-time `Settings not initialized` notice can come from OMP's plugin validator. Check that installation succeeds, then [configure a preset](#presets) and use the model catalog in a fresh OMP process.
 
 - **Upgrade the same ref:** Run `omp plugin upgrade agent-ondemand`. A pinned tag or commit stays pinned. To move to a different tag or commit, run `omp plugin install` again with that ref.
 - **Uninstall:** Run `omp plugin uninstall agent-ondemand` in the same profile. Your preset, model files, and engine are not removed. Restart open OMP sessions after either change.
